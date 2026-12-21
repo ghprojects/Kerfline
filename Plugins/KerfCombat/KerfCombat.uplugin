@@ -1,0 +1,30 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Kerf Combat",
+	"Description": "Drop-in combat basics for any game: a weapon manager with standard shooter controls (slots, modes, mouse wheel, last weapon, melee, a hold ability) on Enhanced Input, a radial weapon wheel with built-in sounds and slow motion, a weapon base with ammo and reload, and a health component with regeneration, limbs and death events.",
+	"Category": "Gameplay",
+	"CreatedBy": "Kerfline contributors",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EngineVersion": "5.8.0",
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "KerfCombat",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "EnhancedInput",
+			"Enabled": true
+		}
+	]
+}

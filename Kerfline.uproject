@@ -1,0 +1,30 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "5.8",
+	"Category": "",
+	"Description": "Kerfline: real-time mesh slicing and dismemberment test game (original).",
+	"Modules": [
+		{
+			"Name": "Kerfline",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"AdditionalDependencies": [
+				"Engine"
+			]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ProceduralMeshComponent",
+			"Enabled": true
+		},
+		{
+			"Name": "KerfCombat",
+			"Enabled": true
+		},
+		{
+			"Name": "KerfSlicer",
+			"Enabled": true
+		}
+	]
+}

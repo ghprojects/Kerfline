@@ -1,0 +1,42 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Kerf Slicer",
+	"Description": "Real-time mesh slicing for Unreal Engine: cut static meshes, procedural meshes and skinned characters along any plane, with capped, watertight pieces and physics. Includes a fan-beam cutter, an assault rifle, a kinetic grab and GPU skinning for cut characters. Needs the Kerf Combat plugin (weapon manager, weapon wheel, health).",
+	"Category": "Gameplay",
+	"CreatedBy": "Kerfline contributors",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EngineVersion": "5.8.0",
+	"CanContainContent": true,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "KerfSlicer",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ProceduralMeshComponent",
+			"Enabled": true
+		},
+		{
+			"Name": "EnhancedInput",
+			"Enabled": true
+		},
+		{
+			"Name": "Niagara",
+			"Enabled": true
+		},
+		{
+			"Name": "KerfCombat",
+			"Enabled": true
+		}
+	]
+}

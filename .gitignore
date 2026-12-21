@@ -1,0 +1,27 @@
+# Unreal build products and caches
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+Plugins/*/Binaries/
+Plugins/*/Intermediate/
+.vs/
+.idea/
+*.sln
+*.VC.db
+*.opensdf
+*.sdf
+*.suo
+.vsconfig
+
+# Content: only the project's own folders are uploaded. Everything else in Content (Epic and Fab
+# asset packs, Manny, Developers, Collections) is licensed for use in Unreal projects but not for
+# redistribution. See THIRD_PARTY_NOTICES.md for how to add the packs to your copy.
+Content/*
+!Content/Kerfline/
+!Content/Maps/
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+*.tmp
