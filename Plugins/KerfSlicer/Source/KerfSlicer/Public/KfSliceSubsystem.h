@@ -37,6 +37,16 @@ struct KERFSLICER_API FKfSliceStats
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FKfOnSliced, AActor*, Target, int32, Pieces, FVector, PlaneNormal);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FKfOnPieceSpawned, AKfDebris*, Piece);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FKfOnRewound, AActor*, Restored);
+
+/** A set of cuts that rewind together: everything cut out of one object (or lost by one character). */
+struct KERFSLICER_API FKfRewindFamily
+{
+	int32 Root = INDEX_NONE;           // the oldest cut of a rigid object (its record id)
+	TWeakObjectPtr<AActor> Whole;      // or: the character that lost the pieces
+	bool IsSet() const { return Root != INDEX_NONE || Whole.IsValid(); }
+	bool operator==(const FKfRewindFamily& O) const { return Root == O.Root && Whole == O.Whole; }
+};
 
 UCLASS()
 class KERFSLICER_API UKfSliceSubsystem : public UTickableWorldSubsystem
@@ -96,6 +106,28 @@ public:
 	float LastLoopsAge = 100.f;
 	bool bShowCuts = false;
 
+	// ---- rewind: every cut is remembered (what was cut, where, and the pieces it made), so it can be undone.
+	// A step undoes the newest cuts of one family: their pieces glow, fly back along the way they came and
+	// fuse into what was cut, put back exactly where it was cut. Step again for the cut before that, until
+	// the object is whole. A character's pieces fly back to it last, wherever it is, and it is made whole
+	// (IKfSliceable::KfRestoreWhole).
+	/** The family Actor belongs to (a piece of something cut, or a character that lost pieces); unset if none. */
+	FKfRewindFamily RewindFamilyOf(AActor* Actor) const;
+	/** The family with a piece (or character) nearest the ray within Radius of it, up to MaxDist; unset if none. */
+	FKfRewindFamily RewindFamilyNear(const FVector& Origin, const FVector& Dir, double MaxDist, double Radius, const AActor* Ignore = nullptr) const;
+	/** Cuts of the family still to undo. */
+	int32 RewindCutsLeft(const FKfRewindFamily& Family) const;
+	/** Start undoing the newest cuts of the family. False if a step is running, a piece is being cut, or nothing is left. */
+	bool RewindStep(const FKfRewindFamily& Family);
+	/** A step is running (its pieces are in flight). */
+	bool IsRewinding() const { return FlightT >= 0.f; }
+	/** Centre of the pieces in flight (or of the family last stepped). */
+	FVector GetRewindFocus() const { return RewindFocus; }
+	/** Cuts remembered now. */
+	int32 NumCutRecords() const { return Records.Num(); }
+	/** Broadcast for each thing a rewind step made whole again (a fused piece, or the restored character). */
+	UPROPERTY(BlueprintAssignable, Category = "Kerf Slicer") FKfOnRewound OnRewound;
+
 	/** Broadcast once per committed cut that hit something. */
 	UPROPERTY(BlueprintAssignable, Category = "Kerf Slicer") FKfOnSliced OnSliced;
 	/** Broadcast for every new loose piece (cut parts and spawned props). */
@@ -104,6 +136,46 @@ public:
 private:
 	void ProcessJobs();
 	void EnforcePieceLimit();
+
+	// one remembered cut
+	struct FCutRecord
+	{
+		int32 Id = 0;
+		int32 Parent = INDEX_NONE;       // the cut that made the thing this cut took apart
+		int32 ParentSlot = INDEX_NONE;   // which of that cut's pieces it was
+		TWeakObjectPtr<AActor> Source;   // what was cut
+		bool bPiece = false;             // a loose piece (it went; it is rebuilt from what is kept here)
+		TSharedPtr<Kf::FSlMesh, ESPMode::ThreadSafe> Geo;
+		Kf::FHull Hull;
+		double Volume = 0;
+		FTransform Xf;                   // where it was when it was cut
+		bool bSimulating = true, bPiecesSimulate = true;
+		TArray<FName> Tags;
+		FVector Anchor = FVector::ZeroVector;   // a character's rewind anchor when it was cut
+		TArray<TWeakObjectPtr<AKfDebris>> Pieces;
+		TArray<FTransform> Birth;        // where each piece appeared
+	};
+	TArray<FCutRecord> Records;
+	int32 NextRecordId = 1;
+	FCutRecord* Recording = nullptr;   // the cut being applied: pieces spawned now are its
+	TMap<TObjectKey<AActor>, FIntPoint> PieceOwner;   // piece -> (record id, slot)
+	FCutRecord* FindRecord(int32 Id);
+	const FCutRecord* FindRecord(int32 Id) const;
+	int32 RootOf(int32 Id) const;
+	bool InFamily(const FCutRecord& R, const FKfRewindFamily& F) const;
+	FKfRewindFamily FamilyOfRecord(int32 Id) const;
+	void ForgetRecord(int32 Id);
+	void PruneRecords();
+	void TickRewind(float Dt);
+	void FinishRewind();
+	// the step in flight
+	struct FFlight { TWeakObjectPtr<AKfDebris> Piece; FTransform From; int32 Record = 0; int32 Slot = 0; };
+	TArray<FFlight> Flights;
+	TArray<int32> FlightRecords;
+	TWeakObjectPtr<AActor> FlightWhole;   // set when this step ends in a character made whole
+	float FlightT = -1.f, FlightLen = 0.45f;
+	FVector RewindFocus = FVector::ZeroVector;
+	UPROPERTY() TObjectPtr<class UMaterialInstanceDynamic> GlowMat;
 
 	TArray<TWeakObjectPtr<AActor>> Sliceables;
 	TMap<TObjectKey<AActor>, IKfSliceable*> SliceableOf;

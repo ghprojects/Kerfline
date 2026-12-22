@@ -85,6 +85,19 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category = "Slicing", meta = (ClampMin = "0"))
 	float CapUVScale = 0.01f;
 
+	// ---- rewind
+	/** Seconds the pieces of one cut take to fly back and fuse (each older cut takes another). */
+	UPROPERTY(Config, EditAnywhere, Category = "Rewind", meta = (ClampMin = "0.05"))
+	float RewindSeconds = 0.45f;
+
+	/** How many cuts are remembered for the rewind; past it the oldest are forgotten (their pieces stay as they are). */
+	UPROPERTY(Config, EditAnywhere, Category = "Rewind", meta = (ClampMin = "0"))
+	int32 MaxCutRecords = 256;
+
+	/** The glow of pieces flying back (emissive colour, HDR). */
+	UPROPERTY(Config, EditAnywhere, Category = "Rewind")
+	FLinearColor RewindGlow = FLinearColor(9.f, 4.6f, 1.1f);
+
 	/** Draw the outline of each cut for a moment (also: console "Kerf.ShowCuts 1"). */
 	UPROPERTY(Config, EditAnywhere, Category = "Debug")
 	bool bShowCuts = false;

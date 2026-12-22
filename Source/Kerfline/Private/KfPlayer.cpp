@@ -1,5 +1,6 @@
 // Kerfline - player character (Wraith), Kerf Cutter (his rifle), sword, animation.
 #include "KfPlayer.h"
+#include "KfComic.h"
 #include "KfBlood.h"
 #include "KfPin.h"
 #include "KfView.h"
@@ -27,6 +28,12 @@
 #include "Kismet/GameplayStatics.h"
 #include "KfHealthComponent.h"
 #include "ProceduralMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Components/AudioComponent.h"
+#include "Engine/StaticMesh.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Sound/SoundWaveProcedural.h"
+#include "UnrealClient.h"
 
 using namespace Kf;
 
@@ -97,6 +104,7 @@ AKfPlayer::AKfPlayer()
 	SwordWeapon = CreateDefaultSubobject<UKfSwordWeapon>(TEXT("SwordWeapon"));
 	SwordWeapon->Slot = 2;
 	Grabber = CreateDefaultSubobject<UKfGrabComponent>(TEXT("KineticGrab"));
+	Rewind = CreateDefaultSubobject<UKfRewindComponent>(TEXT("Rewind"));
 	Weapons = CreateDefaultSubobject<UKfWeaponManagerComponent>(TEXT("WeaponManager"));
 	Life = CreateDefaultSubobject<UKfHealthComponent>(TEXT("Health"));
 	Life->MaxHealth = 100.f;
@@ -118,9 +126,12 @@ AKfPlayer::AKfPlayer()
 void AKfPlayer::BeginPlay()
 {
 	Super::BeginPlay();
-	// Wraith, his rifle is the Kerf Cutter; without his asset pack, Manny carries a built cutter
+	SetupJetpack();
+	// Wraith, his rifle is the Kerf Cutter; without his asset pack (or with -KfOpenBody) the open character
+	// that ships with the repository carries a built cutter, else Manny
+	const bool bOpen = KfOpenMan::IsAvailable() && (KfOpenMan::IsForced() || !KfWraith::Get().bValid) && KfOpenMan::Get().bValid;
 	const KfAnim::FData& W = KfWraith::Get();
-	if (W.bValid)
+	if (W.bValid && !bOpen)
 	{
 		Char = &W; bRifle = true;
 		KfWraith::Swings();                      // the sword strikes are measured once, at the start
@@ -128,10 +139,17 @@ void AKfPlayer::BeginPlay()
 		GunIdle = Idle; GunJog[0] = JogF; GunJog[1] = JogB; GunJog[2] = JogL; GunJog[3] = JogR;
 		RelaxIdle = KfWraith::RelaxIdle; RelaxJog[0] = RelaxJogF; RelaxJog[1] = RelaxJogB; RelaxJog[2] = RelaxJogL; RelaxJog[3] = RelaxJogR;
 	}
+	else if (bOpen)
+	{
+		Char = &KfOpenMan::Get(); bRifle = false;
+		using namespace KfOpenMan;
+		GunIdle = KfOpenMan::GunIdle; GunJog[0] = GunRun; GunJog[1] = GunRunBack; GunJog[2] = GunStrafeL; GunJog[3] = GunStrafeR;
+		RelaxIdle = Idle; RelaxJog[0] = Run; RelaxJog[1] = RunBack; RelaxJog[2] = StrafeL; RelaxJog[3] = StrafeR;
+	}
 	else if (!KfManny::Get().bValid)
 	{
-		// neither pack (a fresh clone of the repository): a code-built figure holding the code-built cutter,
-		// unanimated, so the slicing can still be tried
+		// no character at all (the open character's folder removed, no packs): a code-built figure holding the
+		// code-built cutter, unanimated, so the slicing can still be tried
 		Char = nullptr; bRifle = false;
 		UploadStatic(StandIn, KfMesh::MakeHumanoid(KfMesh::EHumanoid::Engineer).Mesh);
 		StandIn->SetRelativeLocation(FVector(0, 0, -KfPlayerHalfHeight));
@@ -144,7 +162,7 @@ void AKfPlayer::BeginPlay()
 		UploadStatic(CutterMesh, KfMesh::MakeKerfCutter());
 		UploadStatic(SwordMesh, KfMesh::MakeSword());
 		SwordMesh->SetVisibility(false);
-		LastAction = TEXT("No character pack found (Wraith or Manny): you are a stand-in figure. See THIRD_PARTY_NOTICES.md");
+		LastAction = TEXT("No character found (the open character, Wraith or Manny): you are a stand-in figure. See README.md");
 	}
 	else
 	{
@@ -209,7 +227,11 @@ void AKfPlayer::Tick(float Dt)
 		HandleInput(Dt);
 		UpdateWeapons(Dt);
 	}
-	else if (APlayerController* PC = Cast<APlayerController>(GetController()))
+	UpdateJetpack(Cast<APlayerController>(GetController()), Dt);
+	// the rewind (hold G) polls its own key: not while down or while the weapon wheel is open
+	Rewind->bHandleInput = !IsDead() && !Weapons->IsWeaponWheelOpen();
+	if (!Rewind->bHandleInput && Rewind->IsHeld()) Rewind->EndRewind();
+	if (IsDead()) if (APlayerController* PC = Cast<APlayerController>(GetController()))
 	{
 		if (Weapons->bHandleInput) { Weapons->bHandleInput = false; Weapons->CancelWeaponWheel(); Grabber->Drop(); Cutter->ReleaseSpin(); Rifle->StopFiring(); } // no weapons while down
 		if (PC->WasInputKeyJustPressed(EKeys::Enter)) UGameplayStatics::OpenLevel(this, FName(*UGameplayStatics::GetCurrentLevelName(this)));
@@ -241,9 +263,10 @@ void AKfPlayer::AttachWeapons()
 	const int32 Hand = Rig.Bone(TEXT("hand_r")), Fore = Rig.Bone(TEXT("lowerarm_r")), Knuckle = Rig.Bone(TEXT("middle_01_r"));
 	if (Hand < 0 || Fore < 0) return;
 	const FVector HandPos = Rig.BonePos(Hand), ForePos = Rig.BonePos(Fore);
-	const FVector Palm = Knuckle >= 0 ? FMath::Lerp(HandPos, Rig.BonePos(Knuckle), 0.55) : HandPos;
-	const FTransform BodyXf = Body->GetComponentTransform();
 	const FVector ArmDir = (HandPos - ForePos).GetSafeNormal();
+	// no finger bones (the open character): the palm is a hand's breadth on from the wrist
+	const FVector Palm = Knuckle >= 0 ? FMath::Lerp(HandPos, Rig.BonePos(Knuckle), 0.55) : HandPos + ArmDir * 7.0;
+	const FTransform BodyXf = Body->GetComponentTransform();
 	if (!SwordShown())
 	{
 		if (bRifle) return; // the rifle is in his hands already
@@ -265,6 +288,177 @@ void AKfPlayer::AttachWeapons()
 			Z = BodyXf.InverseTransformVectorNoScale(Move);
 		}
 		SwordMesh->SetRelativeLocationAndRotation(Palm, FRotationMatrix::MakeFromXZ(X, Z).Rotator());
+	}
+}
+
+namespace
+{
+	// the jetpack's hiss: a second of rushing noise (a low rumble, a mid roar, a little hiss on top) that
+	// loops without a seam
+	TArray<int16> RenderJetNoise()
+	{
+		const int32 Rate = 48000, N = Rate, C = Rate / 10;
+		TArray<float> Raw;
+		Raw.SetNumUninitialized(N + C);
+		FRandomStream R(7);
+		float Lp = 0, Lp2 = 0, Br = 0;
+		for (int32 i = 0; i < N + C; ++i)
+		{
+			const float Wn = R.FRandRange(-1.f, 1.f);
+			Lp += (Wn - Lp) * 0.16f;
+			Lp2 += (Lp - Lp2) * 0.3f;
+			Br = (Br + Wn * 0.03f) * 0.996f;
+			const float Flutter = 1.f + 0.12f * FMath::Sin(i * UE_TWO_PI * 23.f / Rate);
+			Raw[i] = (Lp2 * 0.9f + Br * 1.6f + (Wn - Lp) * 0.06f) * Flutter;
+		}
+		float Peak = 0.001f;
+		TArray<float> Out;
+		Out.SetNumUninitialized(N);
+		for (int32 i = 0; i < N; ++i)
+		{
+			const float T = i < C ? float(i) / C : 1.f;
+			Out[i] = i < C ? Raw[i] * T + Raw[N + i] * (1.f - T) : Raw[i];
+			Peak = FMath::Max(Peak, FMath::Abs(Out[i]));
+		}
+		TArray<int16> Pcm;
+		Pcm.SetNumUninitialized(N);
+		for (int32 i = 0; i < N; ++i) Pcm[i] = (int16)FMath::Clamp(Out[i] / Peak * 0.7f * 32767.f, -32767.f, 32767.f);
+		return Pcm;
+	}
+}
+
+void AKfPlayer::SetupJetpack()
+{
+	// two blue flames under the discs on the suit's back, a light that flickers with them, and the hiss
+	UStaticMesh* Cone = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cone.Cone"));
+	UMaterialInterface* Glow = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/EngineMaterials/EmissiveMeshMaterial.EmissiveMeshMaterial"));
+	UMaterialInstanceDynamic* Mid = Glow ? UMaterialInstanceDynamic::Create(Glow, this) : nullptr;
+	if (Mid) Mid->SetVectorParameterValue(TEXT("Color"), FLinearColor(0.08f, 0.38f, 1.6f));
+	for (int32 i = 0; i < 2 && Cone; ++i)
+	{
+		USceneComponent* Nozzle = NewObject<USceneComponent>(this);
+		Nozzle->SetupAttachment(GetCapsuleComponent());
+		Nozzle->SetRelativeLocation(FVector(-26.0, i ? 9.0 : -9.0, 40.0));
+		Nozzle->SetRelativeRotation(FRotator(-12.0, 0, 0));    // leaning back a little
+		Nozzle->RegisterComponent();
+		UStaticMeshComponent* F = NewObject<UStaticMeshComponent>(this);
+		F->SetStaticMesh(Cone);
+		if (Mid) F->SetMaterial(0, Mid);
+		F->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		F->SetCastShadow(false);
+		F->SetCanEverAffectNavigation(false);
+		F->SetupAttachment(Nozzle);
+		F->SetRelativeRotation(FRotator(180.0, 0, 0));          // the point downwards
+		F->SetVisibility(false);
+		F->RegisterComponent();
+		JetFlames.Add(F);
+	}
+	JetLight = NewObject<UPointLightComponent>(this);
+	JetLight->SetupAttachment(GetCapsuleComponent());
+	JetLight->SetRelativeLocation(FVector(-70.0, 0, -30.0));   // behind and under, off the suit
+	JetLight->SetIntensityUnits(ELightUnits::Lumens);
+	JetLight->SetIntensity(0.f);
+	JetLight->SetLightColor(FLinearColor(0.45f, 0.72f, 1.f));
+	JetLight->SetAttenuationRadius(350.f);
+	JetLight->SetCastShadows(false);
+	JetLight->SetVisibility(false);
+	JetLight->RegisterComponent();
+
+	static TSharedPtr<TArray<int16>, ESPMode::ThreadSafe> Noise;
+	if (!Noise.IsValid()) Noise = MakeShared<TArray<int16>, ESPMode::ThreadSafe>(RenderJetNoise());
+	USoundWaveProcedural* Wave = NewObject<USoundWaveProcedural>(this);
+	Wave->SetSampleRate(48000);
+	Wave->NumChannels = 1;
+	Wave->Duration = INDEFINITELY_LOOPING_DURATION;
+	Wave->SoundGroup = SOUNDGROUP_Default;
+	Wave->bLooping = false;
+	TSharedPtr<TArray<int16>, ESPMode::ThreadSafe> Pcm = Noise;
+	Wave->OnSoundWaveProceduralUnderflow = FOnSoundWaveProceduralUnderflow::CreateLambda([Pcm](USoundWaveProcedural* W, int32)
+	{
+		W->QueueAudio(reinterpret_cast<const uint8*>(Pcm->GetData()), Pcm->Num() * sizeof(int16));   // the loop, again
+	});
+	JetAudio = NewObject<UAudioComponent>(this);
+	JetAudio->SetupAttachment(GetCapsuleComponent());
+	JetAudio->bAutoActivate = false;
+	JetAudio->bAllowSpatialization = false;
+	JetAudio->SetSound(Wave);
+	JetAudio->RegisterComponent();
+}
+
+void AKfPlayer::KfJetDemo()
+{
+	if (AKfGameMode* GM = GetWorld()->GetAuthGameMode<AKfGameMode>(); GM && GM->IsLeaving()) { AKfGameMode::PendingExec = TEXT("KfJetDemo"); return; }
+	Jump();
+	JetDemoT = 0.f;
+}
+
+void AKfPlayer::UpdateJetpack(APlayerController* PC, float Dt)
+{
+	UCharacterMovementComponent* Mv = GetCharacterMovement();
+	if (!Mv) return;
+	bool bDown = PC && !IsDead() && PC->IsInputKeyDown(EKeys::SpaceBar) && !Weapons->IsWeaponWheelOpen();
+	if (JetDemoT >= 0.f)
+	{
+		// KfJetDemo: as if Space were held from the jump on, with a shot at full thrust and one after
+		const float T0 = JetDemoT;
+		JetDemoT += Dt;
+		bDown = JetDemoT < 2.5f;
+		if (T0 < 1.2f && JetDemoT >= 1.2f) FScreenshotRequest::RequestScreenshot(TEXT("Kerfline_Jet_1_flying.png"), false, false);
+		if (T0 < 2.4f && JetDemoT >= 2.4f) FScreenshotRequest::RequestScreenshot(TEXT("Kerfline_Jet_2_high.png"), false, false);
+		if (T0 < 3.2f && JetDemoT >= 3.2f) FScreenshotRequest::RequestScreenshot(TEXT("Kerfline_Jet_3_falling.png"), false, false);
+		if (JetDemoT > 6.f) { UE_LOG(LogTemp, Display, TEXT("KFJET demo done: fuel %.2f, at %s"), JetFuel, *GetActorLocation().ToCompactString()); JetDemoT = -1.f; }
+		if (bDown && FMath::FloorToInt(T0 * 4) != FMath::FloorToInt(JetDemoT * 4))
+			UE_LOG(LogTemp, Display, TEXT("KFJET t %.2f jetting %d fuel %.2f z %.0f vz %.0f"), JetDemoT, bJetting ? 1 : 0, JetFuel, GetActorLocation().Z, Mv->Velocity.Z);
+	}
+	const bool bAir = Mv->IsFalling();
+	if (PC && PC->WasInputKeyJustPressed(EKeys::SpaceBar)) { JetHeld = 0.f; bJetArmed = bAir; }   // pressed in the air: at once
+	JetHeld = bDown ? JetHeld + Dt : 0.f;
+	if (bDown && JetHeld > 0.25f) bJetArmed = true;                                               // held on after a jump
+	if (!bDown) bJetArmed = false;
+	bJetting = bJetArmed && bDown && bAir && JetFuel > 0.f;
+	if (bJetting)
+	{
+		// against gravity: hard enough to stop a fall in a moment, then a steady climb up to JetMaxRise
+		const float G = FMath::Abs(Mv->GetGravityZ());
+		const float Vz = Mv->Velocity.Z;
+		const float A = Vz < 0.f ? G * 2.8f : (Vz < JetMaxRise ? G * 1.6f : G);
+		const float Step = Dt;
+		// never past the climb speed once gravity takes its share this frame (even across a long frame)
+		Mv->Velocity.Z = FMath::Min(Vz + A * Step, FMath::Max(Vz, JetMaxRise + G * Step));
+		Mv->AirControl = 0.85f;                                   // steer freely while flying
+		Mv->MaxWalkSpeed = FMath::Max(Mv->MaxWalkSpeed, 650.f);
+		JetFuel = FMath::Max(0.f, JetFuel - Dt / JetSeconds);
+		if (JetFuel <= 0.f) LastAction = TEXT("Jetpack empty: it refills on the ground");
+	}
+	else Mv->AirControl = 0.3f;
+	JetGround = bAir ? 0.f : JetGround + Dt;
+	if (JetGround > 0.4f) JetFuel = FMath::Min(1.f, JetFuel + Dt / JetRefillSeconds);
+
+	// flames, light and sound follow the thrust (quick to light, a little slower to die)
+	JetLevel = FMath::FInterpTo(JetLevel, bJetting ? 1.f : 0.f, Dt, bJetting ? 20.f : 9.f);
+	JetFxT += Dt;
+	const bool bShow = JetLevel > 0.02f;
+	for (int32 i = 0; i < JetFlames.Num(); ++i)
+	{
+		UStaticMeshComponent* F = JetFlames[i];
+		if (!F) continue;
+		F->SetVisibility(bShow);
+		if (!bShow) continue;
+		const float Fl = 0.85f + 0.15f * FMath::Sin(JetFxT * 55.f + i * 2.1f) + 0.12f * FMath::FRand();
+		const float Len = 0.34f * JetLevel * Fl, Wd = 0.045f + 0.015f * JetLevel;
+		F->SetRelativeScale3D(FVector(Wd, Wd, Len));
+		F->SetRelativeLocation(FVector(0, 0, -50.0 * Len));       // the base stays at the nozzle as it grows
+	}
+	if (JetLight)
+	{
+		JetLight->SetVisibility(bShow);
+		if (bShow) JetLight->SetIntensity(JetLevel * (220.f + 80.f * FMath::FRand()));
+	}
+	if (JetAudio)
+	{
+		if (bShow && !JetAudio->IsPlaying()) JetAudio->Play();
+		if (JetAudio->IsPlaying()) JetAudio->SetVolumeMultiplier(FMath::Max(0.001f, JetLevel * 0.5f));
+		if (!bShow && JetAudio->IsPlaying()) JetAudio->Stop();
 	}
 }
 
@@ -295,7 +489,8 @@ void AKfPlayer::HandleInput(float Dt)
 	const float S = (PC->IsInputKeyDown(EKeys::D) ? 1.f : 0.f) - (PC->IsInputKeyDown(EKeys::A) ? 1.f : 0.f);
 	if (F != 0) AddMovementInput(Fwd, F);
 	if (S != 0) AddMovementInput(Right, S);
-	// Shift sprints (forward, not while aiming), Space jumps; weapons are the weapon manager's
+	// Shift sprints (forward, not while aiming), Space jumps (held in the air: the jetpack, UpdateJetpack);
+	// weapons are the weapon manager's
 	const bool bSprint = (PC->IsInputKeyDown(EKeys::LeftShift) || PC->IsInputKeyDown(EKeys::RightShift)) && !bAiming && F > 0;
 	GetCharacterMovement()->MaxWalkSpeed = bAiming ? 230.f : (bSprint ? 620.f : 380.f);
 	if (PC->WasInputKeyJustPressed(EKeys::SpaceBar)) Jump();
@@ -303,6 +498,7 @@ void AKfPlayer::HandleInput(float Dt)
 	if (PC->WasInputKeyJustPressed(EKeys::H)) bShowHelp = !bShowHelp;
 	if (PC->WasInputKeyJustPressed(EKeys::F)) PinThrow();
 	if (PC->WasInputKeyJustPressed(EKeys::F1)) if (UKfSliceSubsystem* Sub = UKfSliceSubsystem::Get(this)) Sub->bShowCuts = !Sub->bShowCuts;
+	if (PC->WasInputKeyJustPressed(EKeys::F2)) LastAction = UKfComicLibrary::ToggleComic() ? TEXT("Comic look on (F2)") : TEXT("Comic look off (F2)");
 	if (PC->WasInputKeyJustPressed(EKeys::Escape)) PC->ConsoleCommand(TEXT("quit"));
 }
 

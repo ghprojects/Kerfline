@@ -25,6 +25,14 @@ public:
 	// bSimulate false: the piece stays where it is until it is cut (its pieces then fall).
 	void InitPiece(TSharedPtr<Kf::FSlMesh, ESPMode::ThreadSafe> InGeo, const Kf::FHull& Hull, double Volume, bool bFresh, bool bSimulate = true);
 	const Kf::FSlMesh* GetGeometry() const { return Geo.Get(); }
+	TSharedPtr<Kf::FSlMesh, ESPMode::ThreadSafe> GetSharedGeometry() const { return Geo; }
+	const Kf::FHull& GetHull() const { return Hull; }
+	/** A cut of it is queued or running (it must not be moved or removed until it lands). */
+	bool IsBusy() const { return bBusy; }
+	/** Flying back to where it was cut from (UKfSliceSubsystem::RewindStep): not cut, not hit, no physics. */
+	bool bRewinding = false;
+	/** Draw it in one material (the rewind glow), or back in its own materials with null. */
+	void SetOverrideMaterial(class UMaterialInterface* Material);
 
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
@@ -47,6 +55,7 @@ public:
 
 private:
 	TSharedPtr<Kf::FSlMesh, ESPMode::ThreadSafe> Geo;
+	Kf::FHull Hull;
 	FKfSections Sections;
 	double Volume = 0;
 	bool bBusy = false;

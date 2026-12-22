@@ -2,8 +2,11 @@
 //
 //  * KfAnim (Kerf Slicer plugin): the generic loader.
 //  * KfManny: the engine's template mannequin (/Game/Characters/Mannequins).
+//  * KfOpenMan: the open character that ships with the repository (Content/Kerfline/Characters/OpenMan,
+//    CC0, built by Tools/OpenMan/build_openman.py): a realistic man on mannequin bone names, with his own
+//    idle, walk, runs in four directions (also holding a gun) and a strike. Not a pack: always there.
 //  * KfMonster: the Hollows' body - the Reptilian monster pack (/Game/Reptilian_monster) when the project
-//    has it, else Manny. Intact Hollows draw forced to the slicing LOD, so the sliced pieces are exactly
+//    has it, else the open character (pallid skin), else Manny. Intact Hollows draw forced to the slicing LOD, so the sliced pieces are exactly
 //    what was on screen.
 //  * KfWraith: Paragon: Wraith (/Game/ParagonWraith) - the player. His rifle is part of his mesh
 //    (its own material slot); it is the Kerf Cutter, the beam leaves its Muzzle_01 socket.
@@ -62,6 +65,23 @@ namespace KfMinion
 	const FData& Get();                               // loads on first use; check bValid
 }
 
+namespace KfOpenMan
+{
+	using FData = KfAnim::FData;
+	enum EClip : int32
+	{
+		Idle, Walk, Run, RunBack, StrafeL, StrafeR,
+		GunIdle, GunRun, GunRunBack, GunStrafeL, GunStrafeR,
+		Attack, Attack2, Attack3,                       // the strike, a backhand, a two-handed smash
+		ReactFront, ReactBack, ReactLeft, ReactRight,   // flinches, by the side the blow came from
+		ClipCount
+	};
+	bool IsAvailable();                               // its assets are in the project
+	const FData& Get();                               // loads on first use (game thread); check bValid
+	// -KfOpenBody on the command line: the player and the Hollows use it even when the packs are there
+	bool IsForced();
+}
+
 namespace KfMonster
 {
 	using FData = KfAnim::FData;
@@ -71,6 +91,8 @@ namespace KfMonster
 	// the command line), else Manny. Check bValid.
 	const FData& Get();
 	bool IsReptile();
+	bool IsOpenMan();
+	const TCHAR* BodyName();                          // "Reptilian monster", "open character" or "Manny"
 	float Length(int32 Clip);
 	float GroundSpeed(int32 Clip);                    // cm/s of the planted foot, 0 if unknown
 	// Local transforms of every bone of Get()'s skeleton. The reptile has no attack clip: Manny's punch

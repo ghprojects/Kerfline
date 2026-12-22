@@ -7,6 +7,8 @@
 //  * Kinetic grab (hold E, with any weapon out) - pulls the loose object under the crosshair (a prop or a
 //    cut piece) to float in front of you; left click throws it at the crosshair, letting go of E drops it.
 //  * Sword - a mono-edge blade; each slash cuts along the direction you move the mouse while swinging.
+//  * Rewind (hold G) - what you cut flies back together, newest cut first (Kerf Slicer's UKfRewindComponent);
+//    a Hollow gets its limbs back and stands up whole.
 // Weapons are the Kerf Slicer plugin's: a UKfWeaponManagerComponent routes the standard shooter layout
 // (LMB fire, RMB aim, MMB alt-mode, 1-9 / wheel / Q / hold Tab to switch, hold E grab, V melee) to the
 // gun (slot 1: the cutter, UKfCutterComponent, and the assault rifle, UKfRifleComponent - two modes of
@@ -23,6 +25,7 @@
 #include "KfGrabComponent.h"
 #include "KfWeaponManagerComponent.h"
 #include "KfRifleComponent.h"
+#include "KfRewindComponent.h"
 #include "KfPlayer.generated.h"
 
 class UProceduralMeshComponent;
@@ -51,6 +54,7 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Kerfline") TObjectPtr<UKfCutterComponent> Cutter;
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Kerfline") TObjectPtr<UKfRifleComponent> Rifle;   // the same gun, slot 1's other mode
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Kerfline") TObjectPtr<UKfGrabComponent> Grabber;
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Kerfline") TObjectPtr<UKfRewindComponent> Rewind;   // hold G
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Kerfline") TObjectPtr<class UKfSwordWeapon> SwordWeapon;
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Kerfline") TObjectPtr<UKfWeaponManagerComponent> Weapons;
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Kerfline") TObjectPtr<class UKfHealthComponent> Life;   // integrity: regenerates after 4 s without a hit
@@ -91,8 +95,25 @@ public:
 	double RifleAimErrorDeg(double& OutMuzzleToHand) const;
 	bool HasRifle() const { return bRifle; }
 
+	// ---- jetpack: hold Space in the air. Space pressed while airborne thrusts at once; held on after a
+	// jump, it takes over from the jump. A tank lasts JetSeconds and refills on the ground.
+	UPROPERTY(EditAnywhere, Category = "Kerfline|Jetpack", meta = (ClampMin = "0.5")) float JetSeconds = 4.f;
+	UPROPERTY(EditAnywhere, Category = "Kerfline|Jetpack", meta = (ClampMin = "0.1")) float JetRefillSeconds = 2.5f;
+	UPROPERTY(EditAnywhere, Category = "Kerfline|Jetpack") float JetMaxRise = 550.f;      // climb speed, cm/s
+	float GetJetFuel() const { return JetFuel; }     // 0..1
+	bool IsJetting() const { return bJetting; }
+	UFUNCTION(Exec) void KfJetDemo();   // dev: jump and hold the jetpack for 2.5 s, with screenshots
 
 private:
+	void SetupJetpack();
+	void UpdateJetpack(APlayerController* PC, float Dt);
+	float JetFuel = 1.f, JetHeld = 0.f, JetGround = 0.f, JetFxT = 0.f, JetLevel = 0.f;
+	bool bJetting = false, bJetArmed = false;
+	float JetDemoT = -1.f;
+	UPROPERTY() TArray<TObjectPtr<class UStaticMeshComponent>> JetFlames;
+	UPROPERTY() TObjectPtr<UPointLightComponent> JetLight;
+	UPROPERTY() TObjectPtr<class UAudioComponent> JetAudio;
+
 	void HandleInput(float Dt);
 	void UpdateWeapons(float Dt);
 	void Animate(float Dt);

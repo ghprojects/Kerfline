@@ -20,10 +20,11 @@ AKfDebris::AKfDebris()
 	RootComponent = Mesh;
 }
 
-void AKfDebris::InitPiece(TSharedPtr<FSlMesh, ESPMode::ThreadSafe> InGeo, const FHull& Hull, double InVolume, bool bFresh, bool bSimulate)
+void AKfDebris::InitPiece(TSharedPtr<FSlMesh, ESPMode::ThreadSafe> InGeo, const FHull& InHull, double InVolume, bool bFresh, bool bSimulate)
 {
 	const UKfSlicerSettings& Set = UKfSlicerSettings::Get();
 	Geo = InGeo;
+	Hull = InHull;
 	Volume = InVolume;
 	Sections.Build(*Geo);
 	Sections.Upload(Mesh, *Geo, true);
@@ -83,9 +84,16 @@ void AKfDebris::Tick(float Dt)
 	else if (!bKeepAlive && Volume < Set.CrumbVolume && Set.CrumbLifetime > 0 && Age > Set.CrumbLifetime) Destroy(); // crumbs
 }
 
+void AKfDebris::SetOverrideMaterial(UMaterialInterface* Material)
+{
+	if (!Mesh) return;
+	for (int32 i = 0; i < Sections.Secs.Num(); ++i)
+		Mesh->SetMaterial(i, Material ? Material : UKfSliceSubsystem::MaterialFor(this, Sections.Secs[i].Mat));
+}
+
 bool AKfDebris::KfRayHit(const FVector& O, const FVector& D, double MaxDist, double& OutDist)
 {
-	if (!Geo.IsValid()) return false;
+	if (!Geo.IsValid() || bRewinding) return false;
 	// whole piece first: most rays miss most of the (up to 160) pieces
 	const FBox B = Mesh->Bounds.GetBox();
 	if (B.IsValid && !FMath::LineBoxIntersection(B.ExpandBy(1.0), O, O + D * MaxDist, D * MaxDist)) return false;
@@ -104,7 +112,7 @@ FBox AKfDebris::KfBounds() const
 
 bool AKfDebris::KfPrepareSlice(const FVector& WorldN, double WorldD, FKfSliceJob& Job)
 {
-	if (bBusy || !Geo.IsValid()) return false;
+	if (bBusy || bRewinding || !Geo.IsValid()) return false;
 	const FTransform Xf = Mesh->GetComponentTransform();
 	KfUtil::PlaneToLocal(Xf, WorldN, WorldD, Job.N, Job.D);
 	Job.Mesh = Geo;

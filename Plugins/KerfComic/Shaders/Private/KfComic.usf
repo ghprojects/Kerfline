@@ -1,0 +1,89 @@
+// Kerf Comic - MIT licensed, see LICENSE.
+// InkPS: black ink on silhouettes and creases, found from the depth buffer. It runs before the temporal
+// upscaler (at render resolution), which smooths the lines and keeps them from crawling.
+// CelPS: cel shading - the light flattened into a few hard bands, hue kept - after tonemapping, where
+// the bands sit evenly in what the eye sees.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+#include "/Engine/Private/SceneTexturesCommon.ush"
+
+SCREEN_PASS_TEXTURE_VIEWPORT(Input)
+SCREEN_PASS_TEXTURE_VIEWPORT(Output)
+Texture2D InputTexture;
+SamplerState InputSampler;
+float4 InkParams;   // line width (px at 1080p), threshold, fade distance (cm), strength far away
+float4 CelParams;   // bands, band softness, cel strength, saturation
+
+float2 KfInputUV(float4 SvPosition, out float2 ViewportUV)
+{
+	ViewportUV = (SvPosition.xy - float2(Output_ViewportMin)) * Output_ViewportSizeInverse;
+	return Input_UVViewportMin + ViewportUV * Input_UVViewportSize;
+}
+
+#if KF_INK
+void InkPS(noperspective float4 UVAndScreenPos : TEXCOORD0, float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	float2 ViewportUV;
+	const float2 InputUV = KfInputUV(SvPosition, ViewportUV);
+	const float4 Color = Texture2DSampleLevel(InputTexture, InputSampler, InputUV, 0);
+	// the depth buffer, at render resolution
+	const float2 BufferUV = (ViewportUV * View.ViewSizeAndInvSize.xy + View.ViewRectMin.xy) * View.BufferSizeAndInvSize.zw;
+	const float Width = max(1.0, InkParams.x * View.ViewSizeAndInvSize.y / 1080.0);
+	const float2 S = Width * View.BufferSizeAndInvSize.zw;
+	const float C = LookupDeviceZ(BufferUV);
+	float Ink = 0.0;
+	if (InkParams.x > 0.0 && C > 1e-7)   // the sky itself is never inked
+	{
+		const float L = LookupDeviceZ(BufferUV - float2(S.x, 0.0)), R = LookupDeviceZ(BufferUV + float2(S.x, 0.0));
+		const float U = LookupDeviceZ(BufferUV - float2(0.0, S.y)), D = LookupDeviceZ(BufferUV + float2(0.0, S.y));
+		const float UL = LookupDeviceZ(BufferUV - S), DR = LookupDeviceZ(BufferUV + S);
+		const float UR = LookupDeviceZ(BufferUV + float2(S.x, -S.y)), DL = LookupDeviceZ(BufferUV + float2(-S.x, S.y));
+		// Device depth goes in a straight line across any flat surface on screen, so its second difference
+		// is zero there and jumps at silhouettes and creases. Divided by the depth and the step's angular
+		// size, it reads the same near and far.
+		const float D2 = max(abs(L + R - 2.0 * C) + abs(U + D - 2.0 * C), 0.70710678 * (abs(UL + DR - 2.0 * C) + abs(UR + DL - 2.0 * C)));
+		const float PixelAngle = 2.0 / (abs(View.ViewToClip[1][1]) * View.ViewSizeAndInvSize.y);
+		const float E = D2 / (C * Width * PixelAngle);
+		Ink = smoothstep(InkParams.y, InkParams.y * 2.0, E);
+		// lighter far away, where lines would crowd
+		Ink *= lerp(1.0, InkParams.w, saturate(ConvertFromDeviceZ(C) / InkParams.z));
+	}
+	OutColor = float4(Color.rgb * (1.0 - Ink), Color.a);
+}
+#endif
+
+#if KF_CEL
+float KfValue(float3 C) { return max(max(C.r, C.g), C.b); }
+
+void CelPS(noperspective float4 UVAndScreenPos : TEXCOORD0, float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	float2 ViewportUV;
+	const float2 InputUV = KfInputUV(SvPosition, ViewportUV);
+	const float4 Color = Texture2DSampleLevel(InputTexture, InputSampler, InputUV, 0);
+	float3 Col = Color.rgb;
+	const float Bands = CelParams.x;
+	if (Bands > 0.5)
+	{
+		// The brightness snaps to the nearest band (softened at the edges); hue, saturation and texture
+		// detail stay. The band is picked from a slightly blurred brightness, so band edges follow the
+		// light and shadows rather than every grain of a texture (which would turn into speckle).
+		const float2 T = 2.0 * Input_ExtentInverse;
+		const float2 UVMin = Input_UVViewportBilinearMin, UVMax = Input_UVViewportBilinearMax;
+		float V = 0.0;
+		V += KfValue(Texture2DSampleLevel(InputTexture, InputSampler, clamp(InputUV + float2(-T.x, -T.y), UVMin, UVMax), 0).rgb);
+		V += KfValue(Texture2DSampleLevel(InputTexture, InputSampler, clamp(InputUV + float2( T.x, -T.y), UVMin, UVMax), 0).rgb);
+		V += KfValue(Texture2DSampleLevel(InputTexture, InputSampler, clamp(InputUV + float2(-T.x,  T.y), UVMin, UVMax), 0).rgb);
+		V += KfValue(Texture2DSampleLevel(InputTexture, InputSampler, clamp(InputUV + float2( T.x,  T.y), UVMin, UVMax), 0).rgb);
+		V = (V + 2.0 * KfValue(Col)) / 6.0;
+		const float X = V * Bands;
+		const float F = floor(X);
+		const float Soft = max(CelParams.y, 1e-3);
+		const float Stepped = (F + smoothstep(0.5 - Soft, 0.5 + Soft, X - F)) / Bands;
+		const float Vq = max(Stepped, V * 0.45);   // the darkest band keeps a trace of what is in it
+		Col *= lerp(V, Vq, CelParams.z) / max(V, 1e-4);
+	}
+	const float Luma = dot(Col, float3(0.2126, 0.7152, 0.0722));
+	Col = max(0.0, lerp(Luma.xxx, Col, CelParams.w));
+	OutColor = float4(Col, Color.a);
+}
+#endif

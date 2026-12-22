@@ -44,6 +44,9 @@ namespace KfMat
 		{ TEXT("ReptileArms"), FLinearColor(0.22f, 0.26f, 0.16f), false, HollowFlesh, false, TEXT("/Game/Reptilian_monster/Materials/M_arms.M_arms"), false },
 		{ TEXT("ReptileLegs"), FLinearColor(0.22f, 0.26f, 0.16f), false, HollowFlesh, false, TEXT("/Game/Reptilian_monster/Materials/M_legs.M_legs"), false },
 		{ TEXT("ReptileEyes"), FLinearColor(1.00f, 0.60f, 0.10f) * 3.f, true, HollowFlesh, true, TEXT("/Game/Reptilian_monster/Materials/M_eyes.M_eyes"), false },
+		// the open character (in the repository, CC0): flesh inside
+		{ TEXT("OpenMan"),     FLinearColor(0.62f, 0.55f, 0.50f), false, HollowFlesh, false, TEXT("/Game/Kerfline/Characters/OpenMan/M_OpenMan.M_OpenMan"), false },
+		{ TEXT("OpenHollow"),  FLinearColor(0.42f, 0.45f, 0.40f), false, HollowFlesh, false, TEXT("/Game/Kerfline/Characters/OpenMan/MI_OpenHollow.MI_OpenHollow"), false },
 	};
 
 	const FInfo& Get(int32 M) { return GInfos[FMath::Clamp(M, 0, (int32)Count - 1)]; }

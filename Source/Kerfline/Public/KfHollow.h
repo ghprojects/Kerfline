@@ -47,6 +47,11 @@ public:
 	virtual bool KfPrepareSlice(const FVector& WorldN, double WorldD, FKfSliceJob& Job) override;
 	virtual void KfApplySlice(FKfSliceJob& Job) override;
 	virtual UPrimitiveComponent* KfGrabBody(const FVector& Point, FName& OutBone) override; // a corpse: the limb at Point
+	// the rewind: once every piece it lost has flown back, a fresh, whole Hollow takes its place (standing,
+	// at full health - a corpse comes back too), and this one goes
+	virtual bool KfCanRestoreWhole() const override;
+	virtual AActor* KfRestoreWhole() override;
+	virtual FVector KfRewindAnchor() const override { return PelvisWorld(); }
 
 	void Die(const FVector& Impulse);
 	void KnockBack(const FVector& Velocity, float Damage); // struck by a thrown object: hurt, stagger, shoved
@@ -108,6 +113,16 @@ private:
 	double Scale = 1.0;
 	FVector EntryPoint = FVector::ZeroVector;
 	bool bEntry = false;
+	// On a level with a navmesh (a premade map) it follows a path to its target instead of walking
+	// straight at it: round walls, up ramps and stairs, across bridges. Re-planned a few times a second.
+	FVector ChaseDir(const FVector& Target, float Dt);
+	TArray<FVector> PathPts;
+	int32 PathIdx = 0;
+	float RepathT = 0;
+	float StuckT = 0;
+public:
+	int32 GetPathPoints() const { return PathPts.Num(); }   // smoke test
+private:
 	bool bDead = false;
 	bool bHasArms = true;
 	int32 Limbs = 0;

@@ -19,6 +19,7 @@ namespace KfMat
 		HollowA, HollowB,    // Hollows: the same materials, repainted
 		Container, ContainerIn, Tank, TankIn, Concrete, ConcreteIn, // large props
 		ReptileBody, ReptileHead, ReptileArms, ReptileLegs, ReptileEyes, // Hollows: the Reptilian monster's own materials
+		OpenMan, OpenHollow, // the open (CC0) character in Content/Kerfline/Characters/OpenMan: its skin, and the Hollows' pallid copy
 		Count
 	};
 

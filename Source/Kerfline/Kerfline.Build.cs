@@ -14,8 +14,9 @@ public class Kerfline : ModuleRules
 			"ProceduralMeshComponent",
 			"KerfSlicer",
 			"KerfCombat",
+			"KerfComic",
 			"PhysicsCore",
-			"AIModule", "RenderCore", "RHI", "Niagara"
+			"AIModule", "NavigationSystem", "RenderCore", "RHI", "Niagara"
 		});
 	}
 }

@@ -43,4 +43,17 @@ public:
 	// skeletal mesh and the bone). Null (the default): not grabbable. Loose pieces (AKfDebris) need not
 	// implement it.
 	virtual class UPrimitiveComponent* KfGrabBody(const FVector& Point, FName& OutBone) { return nullptr; }
+
+	// ---- the rewind (UKfSliceSubsystem::RewindStep, UKfRewindComponent)
+	// Loose pieces (AKfDebris) rewind by themselves: their pieces fly back and fuse into what was cut.
+	// Something that stays when it is cut (a character keeps the part it stands on and drops the rest)
+	// takes part only if it says it can be made whole again: once every piece it lost has flown back,
+	// KfRestoreWhole makes it whole and returns the actor that now stands there (itself, or a fresh one
+	// put in its place), or null if it could not. Its cuts are remembered only while KfCanRestoreWhole
+	// says yes when they happen.
+	virtual bool KfCanRestoreWhole() const { return false; }
+	virtual AActor* KfRestoreWhole() { return nullptr; }
+	// Where the pieces it lost fly back to (world): they keep their places relative to this point, so
+	// they find it after it has walked, crawled or fallen somewhere else.
+	virtual FVector KfRewindAnchor() const { return KfBounds().GetCenter(); }
 };

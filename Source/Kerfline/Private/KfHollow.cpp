@@ -26,6 +26,8 @@
 #include "Algo/Sort.h"
 #include "KfGrabComponent.h"
 #include "KfHealthComponent.h"
+#include "NavigationSystem.h"
+#include "NavigationPath.h"
 
 using namespace Kf;
 
@@ -352,9 +354,13 @@ void AKfHollow::Think(float Dt)
 		else { AddMovementInput(ToE.GetSafeNormal(), 1.f); return; }
 	}
 	FVector To = Player->GetActorLocation() - GetActorLocation();
+	const double Dz = FMath::Abs(To.Z);
 	To.Z = 0;
-	const double Dist = To.Length() / Scale;      // in Manny-sized units: a bigger monster reaches further
+	// in Manny-sized units: a bigger monster reaches further. On another floor (a level above or
+	// below) the player is out of reach however close they look from overhead.
+	const double Dist = Dz > 170.0 * Scale ? FMath::Max(To.Length() / Scale, 400.0) : To.Length() / Scale;
 	const FVector Dir = To.GetSafeNormal();
+	const FVector Go = ChaseDir(Player->GetActorLocation(), Dt);   // where to walk: the path's next corner
 	if (!bCrawl)
 	{
 		// the last stretch at a run (most of them), back to a lurch up close
@@ -384,7 +390,7 @@ void AKfHollow::Think(float Dt)
 			if (KP) KP->TakeHit(bHasArms ? 8.f : 4.f, GetActorLocation());
 			return;
 		}
-		if (Dist > 85.0) AddMovementInput(Dir, 1.f);
+		if (Dist > 85.0) AddMovementInput(Go, 1.f);
 		return;
 	}
 	if (bHasArms && Dist < 150.0 && AttackCooldown <= 0)
@@ -403,7 +409,35 @@ void AKfHollow::Think(float Dt)
 		if (KP) KP->TakeHit(6.f, GetActorLocation()); // armless: it can only shove
 		return;
 	}
-	if (Dist > 120.0) AddMovementInput(Dir, 1.f);
+	if (Dist > 120.0) AddMovementInput(Go, 1.f);
+}
+
+FVector AKfHollow::ChaseDir(const FVector& Target, float Dt)
+{
+	const FVector Me = GetActorLocation();
+	const FVector Straight = (Target - Me).GetSafeNormal2D();
+	const AKfGameMode* GM = AKfGameMode::Get(this);
+	if (!GM || !GM->IsPremadeLevel()) return Straight;     // the built levels are one open floor
+	UNavigationSystemV1* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());
+	if (!Nav || !Nav->GetDefaultNavDataInstance()) return Straight;
+	RepathT -= Dt;
+	if (RepathT <= 0 || !PathPts.IsValidIndex(PathIdx))
+	{
+		RepathT = FMath::FRandRange(0.35f, 0.6f);
+		PathPts.Reset();
+		PathIdx = 0;
+		if (const UNavigationPath* Path = UNavigationSystemV1::FindPathToLocationSynchronously(this, Me, Target, this))
+			if (Path->IsValid() && Path->PathPoints.Num() > 1) { PathPts = Path->PathPoints; PathIdx = 1; }
+	}
+	// the corners already reached (close on the floor plan and about the same height)
+	const double Half = GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+	while (PathPts.IsValidIndex(PathIdx) && FVector::Dist2D(Me, PathPts[PathIdx]) < 70.0 && FMath::Abs(Me.Z - Half - PathPts[PathIdx].Z) < 120.0) ++PathIdx;
+	if (!PathPts.IsValidIndex(PathIdx)) return Straight;   // no path (off the navmesh): straight at it
+	// caught on a lip or a step the path ignores: hop
+	StuckT = GetVelocity().Size2D() < 25.0 && !bCrawl && Stagger <= 0 && AttackTimer <= 0 && FVector::Dist2D(Me, Target) > 300.0 ? StuckT + Dt : 0.f;
+	if (StuckT > 1.2f && GetCharacterMovement()->IsMovingOnGround()) { Jump(); StuckT = 0; RepathT = 0; }
+	const FVector D = (PathPts[PathIdx] - Me).GetSafeNormal2D();
+	return D.IsNearlyZero() ? Straight : D;
 }
 
 float AKfHollow::AttackProgress() const
@@ -956,6 +990,31 @@ void AKfHollow::EndRagdoll()
 	if (AKfGameMode* GM = AKfGameMode::Get(this)) GM->ActiveRagdolls = FMath::Max(0, GM->ActiveRagdolls - 1);
 	Ragdoll->PutAllRigidBodiesToSleep();       // hold still for the few frames the bake takes
 	DeathVelocity = FVector::ZeroVector;
+}
+
+bool AKfHollow::KfCanRestoreWhole() const
+{
+	return !bBaking && (!bDead || bRagdoll) && !IsActorBeingDestroyed() && Rig.Mesh.IsValid();
+}
+
+AActor* AKfHollow::KfRestoreWhole()
+{
+	UWorld* W = GetWorld();
+	if (!W || !KfCanRestoreWhole()) return nullptr;
+	// standing where its pelvis is now (a crawler or a corpse lies somewhere else than its capsule)
+	const FVector Pelvis = PelvisWorld();
+	const AKfHollow* Def = GetDefault<AKfHollow>();
+	const float Half = Def && Def->GetCapsuleComponent() ? Def->GetCapsuleComponent()->GetUnscaledCapsuleHalfHeight() : 88.f;
+	FVector At(Pelvis.X, Pelvis.Y, GetActorLocation().Z);
+	FCollisionQueryParams Q(SCENE_QUERY_STAT(KfHollowRestore), false, this);
+	FHitResult Hit;
+	if (W->LineTraceSingleByChannel(Hit, Pelvis + FVector(0, 0, 150), Pelvis - FVector(0, 0, 600), ECC_WorldStatic, Q)) At.Z = Hit.ImpactPoint.Z + Half + 2.0;
+	FActorSpawnParameters Sp;
+	Sp.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AdjustIfPossibleButAlwaysSpawn;
+	AKfHollow* New = W->SpawnActor<AKfHollow>(GetClass(), At, FRotator(0.f, GetActorRotation().Yaw, 0.f), Sp);
+	if (!New) return nullptr;
+	Destroy();
+	return New;
 }
 
 void AKfHollow::RetireCorpse()

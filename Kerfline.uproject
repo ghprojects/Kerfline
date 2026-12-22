@@ -25,6 +25,10 @@
 		{
 			"Name": "KerfSlicer",
 			"Enabled": true
+		},
+		{
+			"Name": "KerfComic",
+			"Enabled": true
 		}
 	]
 }

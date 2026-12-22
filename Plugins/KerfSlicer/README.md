@@ -5,7 +5,8 @@ Real-time mesh slicing for Unreal Engine 5. Cut static meshes, code-built meshes
 It also includes ready-made gameplay pieces for your pawn:
 * a **fan-beam cutter**: a gun that cuts along the line shown by its reticle;
 * an **assault rifle**: hitscan bullets, full auto or single shots, spread, recoil, muzzle flash, tracers. Its bullets deal standard Unreal damage;
-* a **kinetic grab**: pull a loose piece to you, then carry, drop or throw it.
+* a **kinetic grab**: pull a loose piece to you, then carry, drop or throw it;
+* a **rewind**: hold a key and what you cut flies back together, cut by cut, until it is whole.
 
 The weapons are built on the **Kerf Combat** plugin, which comes with it: a weapon manager with standard shooter controls, a radial weapon wheel, ammo and reload, and a health component. See `Plugins/KerfCombat/README.md`.
 
@@ -92,6 +93,14 @@ Cuttable pieces can be grabbed: cut parts, and meshes made cuttable as in step 1
 **The pull's look** (*Effects*, optional). Each slot takes any Niagara system that leaves a ribbon trail as it moves, such as an arrow or projectile trail:
 * **Pull Stream**: while something is held, copies of it keep flying from the piece to you. Each one travels a spiralling, wavy path, so the pull looks like a current pouring into your hand. Tune it with **Stream Interval**, **Stream Travel Time**, **Stream Amplitude** and **Stream Turns**. In C++, set `StreamTarget` to end it at a hand or a gun.
 * **Held Trail**: rides on the held piece. After a throw it stays on the piece through the air.
+
+### The rewind
+Add a **Kf Rewind** component to your pawn. Holding **G** (its **Key**; untick **Handle Input** to drive it yourself with **Begin Rewind** / **End Rewind**) rewinds what was cut under the crosshair, within **Range**:
+* The newest cuts are undone first. Their pieces glow (**Rewind Glow** in Project Settings → Kerf Slicer) and fly back over **Rewind Seconds** to where they were cut, then join into the piece they came from. Keep holding to undo the next cut, until the thing is whole again where it stood, with its physics as it was. Let go to stop part-way.
+* The slice subsystem remembers up to **Max Cut Records** cuts (256). Pieces that are destroyed (by the debris limit, say) drop out of their family; what is left still flies back.
+* A cuttable actor of your own (an `IKfSliceable`) can be put back together too: return true from `KfCanRestoreWhole()` and spawn the whole actor in `KfRestoreWhole()`. Its cut-off parts fly back to it first. The Kerfline demo's Hollows do this: they stand up whole, at full health.
+* To build your own rewind in C++, `UKfSliceSubsystem` has `RewindFamilyNear` / `RewindFamilyOf` (what a piece belongs to), `RewindStep`, `RewindCutsLeft`, `IsRewinding` and the `OnRewound` event.
+* **Get State** (Idle, No Target, Rewinding, Done), **Get Cuts Left** and **On Restored** drive a HUD. It plays its own synthesized sounds (**Sound Volume**) and lights the pieces in flight (**Light Lumens**).
 
 ### 4. The assault rifle
 Add a **Kf Rifle**. Hold left mouse to fire at **Fire Rate** (600 a minute). Right mouse aims, which tightens the spread and softens the kick. Middle mouse switches between full auto and single shots.
@@ -197,6 +206,7 @@ Its settings (keys, the weapon wheel, sounds, slow-down) are listed in `Plugins/
 | Weapon manager, weapon wheel, ammo, health | **Kerf Combat** (see its README) |
 | Start Firing, Stop Firing, Fire Shot, Toggle Fire Mode, Get Spread, On Shot | **Kf Rifle** |
 | Get Volume, Age, Keep Alive, Pieces Simulate | **Kf Debris** (each loose piece) |
+| Begin Rewind, End Rewind, Get State, Get Cuts Left, On Restored | **Kf Rewind** |
 
 *Slice All In Radius* is an easy way to make a sword, an explosion or a trap: give it a point and a plane normal.
 

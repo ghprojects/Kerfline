@@ -10,6 +10,7 @@
 #include "Materials/Material.h"
 #include "MaterialDomain.h"
 #include "Materials/MaterialInterface.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "ProceduralMeshComponent.h"
 #include "UObject/UObjectIterator.h"
 
@@ -44,6 +45,11 @@ void UKfSliceSubsystem::Deinitialize()
 	// worker tasks hold raw pointers into their jobs: let them finish before the jobs go away
 	for (const FKfSliceJobPtr& J : Jobs) if (J.IsValid() && J->Task.IsValid()) J->Task.Wait();
 	Jobs.Reset();
+	Records.Reset();
+	PieceOwner.Reset();
+	Flights.Reset();
+	FlightRecords.Reset();
+	FlightT = -1.f;
 	Super::Deinitialize();
 }
 
@@ -115,7 +121,9 @@ bool UKfSliceSubsystem::SliceActor(AActor* Target, FVector Point, FVector Normal
 
 void UKfSliceSubsystem::Tick(float Dt)
 {
+	TickRewind(Dt);
 	ProcessJobs();
+	PruneRecords();
 	EnforcePieceLimit();
 	LastLoopsAge += Dt;
 	if ((bShowCuts || UKfSlicerSettings::Get().bShowCuts) && LastLoopsAge < 1.5f)
@@ -144,7 +152,44 @@ void UKfSliceSubsystem::ProcessJobs()
 		if (!S) continue; // target went away while its job was running
 		const double C0 = KfNowMs();
 		const FString Name = T->GetClass()->GetName();
+		// remember the cut for the rewind: what was cut and where (the pieces join it as they spawn)
+		FCutRecord Rec;
+		bool bRecord = false;
+		if (AKfDebris* Dp = Cast<AKfDebris>(T))
+		{
+			if (Job->bOk && Dp->GetSharedGeometry().IsValid())
+			{
+				bRecord = true;
+				Rec.bPiece = true;
+				Rec.Geo = Dp->GetSharedGeometry();
+				Rec.Hull = Dp->GetHull();
+				Rec.Volume = Dp->GetVolume();
+				Rec.Xf = Job->CutToWorld;        // its pieces were placed from this transform
+				Rec.bSimulating = Dp->Mesh->IsSimulatingPhysics();
+				Rec.bPiecesSimulate = Dp->bPiecesSimulate;
+				Rec.Tags = Dp->Tags;
+				if (const FIntPoint* Own = PieceOwner.Find(Dp)) { Rec.Parent = Own->X; Rec.ParentSlot = Own->Y; }
+			}
+		}
+		else if (Job->bOk && S->KfCanRestoreWhole())
+		{
+			bRecord = true;
+			Rec.Anchor = S->KfRewindAnchor();
+		}
+		if (bRecord) { Rec.Source = T; Rec.Id = NextRecordId++; Recording = &Rec; }
 		{ KF_PROF(Commit); S->KfApplySlice(*Job); }
+		Recording = nullptr;
+		if (bRecord)
+		{
+			if (Rec.bPiece) PieceOwner.Remove(T);   // it went: its pieces stand for it now
+			// a character that did not survive its own cut cannot be made whole: its pieces are just pieces
+			if (Rec.Pieces.Num() > 0 && (Rec.bPiece || (IsValid(T) && !T->IsActorBeingDestroyed())))
+			{
+				const int32 Id = Rec.Id;
+				const FCutRecord& Added = Records[Records.Add(MoveTemp(Rec))];
+				for (int32 k = 0; k < Added.Pieces.Num(); ++k) if (Added.Pieces[k].IsValid()) PieceOwner.Add(Added.Pieces[k].Get(), FIntPoint(Id, k));
+			}
+		}
 		++Done;
 		if (!Job->bOk) continue;
 		Stats.Cuts++;
@@ -181,6 +226,7 @@ AKfDebris* UKfSliceSubsystem::SpawnPiece(const FFragment& Fr, const FTransform& 
 	AKfDebris* D = GetWorld()->SpawnActor<AKfDebris>(AKfDebris::StaticClass(), Xf, P);
 	if (!D) return nullptr;
 	D->InitPiece(MakeShared<FSlMesh, ESPMode::ThreadSafe>(Fr.Mesh), Fr.Hull, Fr.Volume, bFresh, bSimulate);
+	if (Recording) { Recording->Pieces.Add(D); Recording->Birth.Add(D->GetActorTransform()); }
 	if (bSimulate)
 	{
 		D->Mesh->SetPhysicsLinearVelocity(Velocity);
@@ -220,6 +266,291 @@ void UKfSliceSubsystem::EnforcePieceLimit()
 	});
 	const int32 Excess = Pieces.Num() - Set.MaxPieces;
 	for (int32 i = 0; i < Excess; ++i) if (Pieces[i].IsValid() && !Pieces[i]->bKeepAlive) Pieces[i]->Destroy();
+}
+
+// ------------------------------------------------------------------- rewind
+UKfSliceSubsystem::FCutRecord* UKfSliceSubsystem::FindRecord(int32 Id)
+{
+	return Id == INDEX_NONE ? nullptr : Records.FindByPredicate([Id](const FCutRecord& R) { return R.Id == Id; });
+}
+
+const UKfSliceSubsystem::FCutRecord* UKfSliceSubsystem::FindRecord(int32 Id) const
+{
+	return Id == INDEX_NONE ? nullptr : Records.FindByPredicate([Id](const FCutRecord& R) { return R.Id == Id; });
+}
+
+int32 UKfSliceSubsystem::RootOf(int32 Id) const
+{
+	for (int32 Guard = 0; Guard < 4096; ++Guard)
+	{
+		const FCutRecord* R = FindRecord(Id);
+		if (!R) return INDEX_NONE;
+		if (!FindRecord(R->Parent)) return Id;
+		Id = R->Parent;
+	}
+	return INDEX_NONE;
+}
+
+FKfRewindFamily UKfSliceSubsystem::FamilyOfRecord(int32 Id) const
+{
+	FKfRewindFamily F;
+	const FCutRecord* Root = FindRecord(RootOf(Id));
+	if (!Root) return F;
+	if (Root->bPiece) F.Root = Root->Id;
+	else F.Whole = Root->Source;
+	return F;
+}
+
+bool UKfSliceSubsystem::InFamily(const FCutRecord& R, const FKfRewindFamily& F) const
+{
+	const FCutRecord* Root = FindRecord(RootOf(R.Id));
+	if (!Root) return false;
+	if (F.Whole.IsValid()) return !Root->bPiece && Root->Source == F.Whole;
+	return Root->bPiece && Root->Id == F.Root;
+}
+
+FKfRewindFamily UKfSliceSubsystem::RewindFamilyOf(AActor* Actor) const
+{
+	if (!Actor) return FKfRewindFamily();
+	if (const FIntPoint* Own = PieceOwner.Find(Actor)) return FamilyOfRecord(Own->X);
+	for (const FCutRecord& R : Records)
+		if (!R.bPiece && R.Source.Get() == Actor) { FKfRewindFamily F; F.Whole = Actor; return F; }
+	return FKfRewindFamily();
+}
+
+FKfRewindFamily UKfSliceSubsystem::RewindFamilyNear(const FVector& O, const FVector& Dir, double MaxDist, double Radius, const AActor* Ignore) const
+{
+	const FVector D = Dir.GetSafeNormal();
+	double HitT = MaxDist;
+	if (AActor* Hit = RayFirst(O, D, MaxDist, HitT, Ignore))
+	{
+		const FKfRewindFamily F = RewindFamilyOf(Hit);
+		if (F.IsSet()) return F;
+	}
+	// nothing of a family right under the ray: the nearest piece (or character) beside it
+	double Best = Radius;
+	int32 BestRecord = INDEX_NONE;
+	auto Consider = [&](const FVector& P, double Size, int32 RecordId)
+	{
+		const double T = FVector::DotProduct(P - O, D);
+		if (T <= 0.0 || T > MaxDist) return;
+		const double Off = FMath::Max(0.0, FVector::Dist(P, O + D * T) - Size);
+		if (Off < Best) { Best = Off; BestRecord = RecordId; }
+	};
+	for (const FCutRecord& R : Records)
+	{
+		for (const TWeakObjectPtr<AKfDebris>& W : R.Pieces)
+			if (const AKfDebris* Pc = W.Get(); Pc && Pc != Ignore && !Pc->bRewinding) Consider(Pc->GetActorLocation(), Pc->KfBounds().GetExtent().Size() * 0.5, R.Id);
+		if (!R.bPiece)
+			if (AActor* Src = R.Source.Get(); Src && Src != Ignore)
+				if (IKfSliceable* S = AsSliceable(Src)) Consider(S->KfRewindAnchor(), 40.0, R.Id);
+	}
+	return BestRecord == INDEX_NONE ? FKfRewindFamily() : FamilyOfRecord(BestRecord);
+}
+
+int32 UKfSliceSubsystem::RewindCutsLeft(const FKfRewindFamily& F) const
+{
+	if (!F.IsSet()) return 0;
+	int32 N = 0;
+	for (const FCutRecord& R : Records) N += InFamily(R, F) ? 1 : 0;
+	return N;
+}
+
+void UKfSliceSubsystem::ForgetRecord(int32 Id)
+{
+	for (auto It = PieceOwner.CreateIterator(); It; ++It) if (It->Value.X == Id) It.RemoveCurrent();
+	for (FCutRecord& R : Records) if (R.Parent == Id) { R.Parent = INDEX_NONE; R.ParentSlot = INDEX_NONE; }
+	Records.RemoveAll([Id](const FCutRecord& R) { return R.Id == Id; });
+}
+
+void UKfSliceSubsystem::PruneRecords()
+{
+	// a character that went (killed and baked, removed by the game) takes its cuts with it
+	TArray<int32> Gone;
+	for (const FCutRecord& R : Records)
+		if (!R.bPiece && !R.Source.IsValid() && !FlightRecords.Contains(R.Id)) Gone.Add(R.Id);
+	for (int32 Id : Gone) ForgetRecord(Id);
+	// only so many are kept: the oldest go first (their pieces stay as they are)
+	const int32 Max = FMath::Max(0, UKfSlicerSettings::Get().MaxCutRecords);
+	for (int32 i = 0; Records.Num() > Max && i < Records.Num();)
+	{
+		if (FlightRecords.Contains(Records[i].Id)) { ++i; continue; }
+		ForgetRecord(Records[i].Id);
+	}
+}
+
+bool UKfSliceSubsystem::RewindStep(const FKfRewindFamily& F)
+{
+	if (IsRewinding() || !F.IsSet()) return false;
+	PruneRecords();
+	TArray<int32> Fam;
+	for (const FCutRecord& R : Records) if (InFamily(R, F)) Fam.Add(R.Id);
+	if (Fam.Num() == 0) return false;
+	// cuts of loose pieces first, newest first: a cut is ready once nothing cut out of its pieces is left
+	// to undo. Every ready cut goes in the same step (they share no pieces).
+	TArray<int32> Step;
+	for (int32 Id : Fam)
+	{
+		const FCutRecord* R = FindRecord(Id);
+		if (!R->bPiece) continue;
+		bool bLeaf = true;
+		for (int32 Other : Fam) if (FindRecord(Other)->Parent == Id) { bLeaf = false; break; }
+		if (bLeaf) Step.Add(Id);
+	}
+	AActor* Whole = nullptr;
+	if (Step.Num() == 0)
+	{
+		// only the character's own cuts are left: all its pieces fly back at once and it is made whole
+		Whole = F.Whole.Get();
+		const IKfSliceable* S = AsSliceable(Whole);
+		if (!S || !S->KfCanRestoreWhole()) return false;
+		for (int32 Id : Fam) if (!FindRecord(Id)->bPiece) Step.Add(Id);
+	}
+	// nothing in the step may be in the middle of being cut
+	for (int32 Id : Step)
+		for (const TWeakObjectPtr<AKfDebris>& W : FindRecord(Id)->Pieces)
+			if (W.IsValid() && W->IsBusy()) return false;
+	const UKfSlicerSettings& Set = UKfSlicerSettings::Get();
+	if (!GlowMat)
+		if (UMaterialInterface* Base = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/EngineMaterials/EmissiveMeshMaterial.EmissiveMeshMaterial")))
+			GlowMat = UMaterialInstanceDynamic::Create(Base, this);
+	if (GlowMat) GlowMat->SetVectorParameterValue(TEXT("Color"), Set.RewindGlow);
+	Flights.Reset();
+	FVector Sum = FVector::ZeroVector;
+	for (int32 Id : Step)
+	{
+		const FCutRecord* R = FindRecord(Id);
+		for (int32 k = 0; k < R->Pieces.Num(); ++k)
+		{
+			AKfDebris* D = R->Pieces[k].Get();
+			if (!D) continue;
+			FFlight& Fl = Flights.AddDefaulted_GetRef();
+			Fl.Piece = D; Fl.From = D->GetActorTransform(); Fl.Record = Id; Fl.Slot = k;
+			D->bRewinding = true;
+			D->bKeepAlive = true;   // the piece limit leaves it alone while it flies
+			D->Mesh->SetSimulatePhysics(false);
+			D->Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			D->SetOverrideMaterial(GlowMat);
+			Sum += Fl.From.GetLocation();
+		}
+	}
+	FlightRecords = Step;
+	FlightWhole = Whole;
+	FlightT = 0.f;
+	FlightLen = FMath::Max(0.05f, Set.RewindSeconds);
+	if (Flights.Num() > 0) RewindFocus = Sum / Flights.Num();
+	else if (const FCutRecord* R = FindRecord(Step[0])) RewindFocus = R->bPiece ? R->Xf.GetLocation() : R->Anchor;
+	return true;
+}
+
+void UKfSliceSubsystem::TickRewind(float Dt)
+{
+	if (FlightT < 0.f) return;
+	FlightT += Dt;
+	const float A = FMath::Clamp(FlightT / FlightLen, 0.f, 1.f);
+	const float E = A * A * (3.f - 2.f * A);
+	if (GlowMat) GlowMat->SetVectorParameterValue(TEXT("Color"), UKfSlicerSettings::Get().RewindGlow * (0.75f + 0.5f * FMath::Sin(FlightT * 40.f) * (1.f - A) + 0.6f * A));
+	// a character's pieces find it where it is now: their places are kept relative to its anchor
+	FVector Shift = FVector::ZeroVector;
+	bool bShift = false;
+	FVector Sum = FVector::ZeroVector;
+	int32 N = 0;
+	for (const FFlight& Fl : Flights)
+	{
+		AKfDebris* D = Fl.Piece.Get();
+		const FCutRecord* R = FindRecord(Fl.Record);
+		if (!D || !R || !R->Birth.IsValidIndex(Fl.Slot)) continue;
+		FTransform To = R->Birth[Fl.Slot];
+		if (!R->bPiece)
+		{
+			if (!bShift)
+			{
+				bShift = true;
+				if (const IKfSliceable* S = AsSliceable(R->Source.Get())) Shift = S->KfRewindAnchor() - R->Anchor;
+			}
+			To.AddToTranslation(Shift);
+		}
+		const FVector P0 = Fl.From.GetLocation(), P1 = To.GetLocation();
+		const double Lift = FMath::Min(60.0, FVector::Dist(P0, P1) * 0.15) * FMath::Sin(PI * A);   // a slight arc
+		const FVector P = FMath::Lerp(P0, P1, (double)E) + FVector(0, 0, Lift);
+		const FQuat Q = FQuat::Slerp(Fl.From.GetRotation(), To.GetRotation(), E);
+		D->SetActorLocationAndRotation(P, Q, false, nullptr, ETeleportType::TeleportPhysics);
+		Sum += P; ++N;
+	}
+	if (N > 0) RewindFocus = Sum / N;
+	if (A >= 1.f) FinishRewind();
+}
+
+void UKfSliceSubsystem::FinishRewind()
+{
+	FlightT = -1.f;
+	const TArray<FFlight> Fl = MoveTemp(Flights);
+	const TArray<int32> Recs = MoveTemp(FlightRecords);
+	Flights.Reset();
+	FlightRecords.Reset();
+	AActor* Whole = FlightWhole.Get();
+	const bool bWholeStep = Recs.Num() > 0 && FindRecord(Recs[0]) && !FindRecord(Recs[0])->bPiece;
+	FlightWhole = nullptr;
+	auto RemovePieces = [&](int32 Id)
+	{
+		for (const FFlight& F : Fl)
+			if (F.Record == Id)
+				if (AKfDebris* D = F.Piece.Get()) { PieceOwner.Remove(D); D->Destroy(); }
+	};
+	TArray<AActor*> Restored;
+	if (!bWholeStep)
+	{
+		for (int32 Id : Recs)
+		{
+			const FCutRecord* R = FindRecord(Id);
+			if (!R || !R->Geo.IsValid()) continue;
+			RemovePieces(Id);
+			// the piece as it was, where it was cut
+			FActorSpawnParameters P;
+			P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			AKfDebris* D = GetWorld()->SpawnActor<AKfDebris>(AKfDebris::StaticClass(), FTransform(R->Xf.GetRotation(), R->Xf.GetLocation()), P);
+			if (D)
+			{
+				D->InitPiece(R->Geo, R->Hull, R->Volume, false, R->bSimulating);
+				D->bPiecesSimulate = R->bPiecesSimulate;
+				D->Tags = R->Tags;
+				// it takes its old place among the pieces of the cut before
+				if (FCutRecord* Q = FindRecord(R->Parent); Q && Q->Pieces.IsValidIndex(R->ParentSlot))
+				{
+					Q->Pieces[R->ParentSlot] = D;
+					PieceOwner.Add(D, FIntPoint(Q->Id, R->ParentSlot));
+				}
+				Restored.Add(D);
+			}
+			for (auto It = PieceOwner.CreateIterator(); It; ++It) if (It->Value.X == Id) It.RemoveCurrent();
+			Records.RemoveAll([Id](const FCutRecord& X) { return X.Id == Id; });
+		}
+	}
+	else
+	{
+		IKfSliceable* S = AsSliceable(Whole);
+		AActor* New = S && S->KfCanRestoreWhole() ? S->KfRestoreWhole() : nullptr;
+		if (New)
+		{
+			for (int32 Id : Recs) { RemovePieces(Id); ForgetRecord(Id); }
+			Restored.Add(New);
+		}
+		else
+		{
+			// it could not be made whole: its pieces drop where they are and are no longer its
+			for (const FFlight& F : Fl)
+				if (AKfDebris* D = F.Piece.Get())
+				{
+					D->bRewinding = false;
+					D->bKeepAlive = false;
+					D->Mesh->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+					D->Mesh->SetSimulatePhysics(true);
+					D->SetOverrideMaterial(nullptr);
+				}
+			for (int32 Id : Recs) ForgetRecord(Id);
+		}
+	}
+	for (AActor* A : Restored) OnRewound.Broadcast(A);
 }
 
 // ------------------------------------------------------------------- materials

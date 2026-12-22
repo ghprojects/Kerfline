@@ -7,6 +7,7 @@
 #include "KfHUD.h"
 #include "KfMeshes.h"
 #include "KfManny.h"
+#include "PhysicsEngine/PhysicsAsset.h"
 #include "KfSubway.h"
 #include "KfSliceLibrary.h"
 #include "KfStation.h"
@@ -38,6 +39,7 @@
 #include "NiagaraSystem.h"
 #include "TimerManager.h"
 #include "KfView.h"
+#include "KfComic.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerStart.h"
 #include "HAL/PlatformTime.h"
@@ -124,6 +126,32 @@ void AKfGameMode::BuildMaterials()
 
 void AKfGameMode::StartPlay()
 {
+	// the comic look (Kerf Comic) is on from the start; F2 turns it off and on, -KfNoComic starts without it
+	static bool bComicSet = false;
+	if (!bComicSet) { bComicSet = true; UKfComicLibrary::SetComicEnabled(!FParse::Param(FCommandLine::Get(), TEXT("KfNoComic"))); }
+	const bool bEntry = GetWorld() && GetWorld()->GetOutermost()->GetName().StartsWith(TEXT("/Engine/Maps/Entry"));
+	if (ShouldOpenPremade() || bEntry)
+	{
+		// the game starts on the engine's empty entry map (it loads at once) and opens the real level from
+		// there: the premade map when its pack is here, else the subway
+		bLeaving = true;
+		const TCHAR* Map = ShouldOpenPremade() ? ChosenPremadeMap() : TEXT("/Game/Maps/Subway");
+		UE_LOG(LogKerfline, Display, TEXT("KFLEVEL opening %s (-KfSubway or -KfStation stays on the built levels, -KfMegastructure picks the megastructure)"), Map);
+		UGameplayStatics::OpenLevel(this, FName(Map));
+		Super::StartPlay();
+		return;
+	}
+	if (!PendingExec.IsEmpty())
+	{
+		// a command line command that ran on the entry map: run it here, once this level has started
+		const FString Cmd = MoveTemp(PendingExec);
+		PendingExec.Reset();
+		FTimerHandle H;
+		GetWorldTimerManager().SetTimer(H, FTimerDelegate::CreateWeakLambda(this, [this, Cmd]()
+		{
+			if (APlayerController* PC = UGameplayStatics::GetPlayerController(this, 0)) PC->ConsoleCommand(Cmd);
+		}), 0.2f, false);
+	}
 	BuildMaterials();
 	BuildLevel();
 	SpawnProps();
@@ -171,6 +199,7 @@ void AKfGameMode::BuildLevel()
 	AKfStation* Station = nullptr;
 	for (TActorIterator<AKfSubway> It(GetWorld()); It; ++It) { Subway = *It; break; }
 	for (TActorIterator<AKfStation> It(GetWorld()); It; ++It) { Station = *It; break; }
+	if (!Subway && !Station && IsPremadeMap(GetWorld())) { SetupPremadeLevel(); return; }
 	const bool bPack = AKfSubway::IsAvailable() && !FParse::Param(FCommandLine::Get(), TEXT("KfStation"));
 	bool bMovePlayer = false;
 	if (Subway && (!bPack || Station)) { Subway->Destroy(); Subway = nullptr; bMovePlayer = !Station; }
@@ -285,6 +314,7 @@ void AKfGameMode::SpawnSubwayProps(const AKfSubway* Sub)
 
 void AKfGameMode::SpawnProps()
 {
+	if (bPremade) { SpawnPremadeProps(); return; }
 	for (TActorIterator<AKfSubway> It(GetWorld()); It; ++It) { SpawnSubwayProps(*It); return; }
 	FRandomStream R(7331);
 	auto Prop = [this](FSlMesh&& M, const FVector& Pos, double Yaw)
@@ -371,6 +401,8 @@ bool AKfGameMode::RequestSlice(AActor* Target, const FVector& N, double D)
 void AKfGameMode::Tick(float Dt)
 {
 	FreshPieces.Reset();   // pieces spawned outside a cut (props, baked bodies) belong to no cut
+	if (bLeaving) { Super::Tick(Dt); return; }
+	if (bPremade) TickPremade(Dt);
 	KfBlood::Tick();
 	// the blood's shaders, warmed on the first frame there's a camera (drawn just in front of it)
 	if (!KfBlood::IsWarm() && KfBlood::IsAvailable())
@@ -405,21 +437,25 @@ void AKfGameMode::Tick(float Dt)
 				if (APlayerController* PC = UGameplayStatics::GetPlayerController(this, 0)) PC->ConsoleCommand(TEXT("quit"));
 		}
 	}
-	if (SmokeStep >= 0) SmokeTick(Dt);
+	if (SmokeStep >= 0) { if (bPremade) PremadeSmokeTick(Dt); else SmokeTick(Dt); }
 	else if (StressPhase >= 0) StressTick(Dt);
 	else UpdateWaves(Dt);
 }
 
 void AKfGameMode::UpdateWaves(float Dt)
 {
+	if (bPremade && !bNavReady) return;      // the first wave waits for the navmesh (a few seconds)
 	int32 Alive = 0;
 	for (TActorIterator<AKfHollow> It(GetWorld()); It; ++It) if (!It->IsDead()) ++Alive;
-	if (ToSpawn == 0 && Alive == 0)
+	// on a premade map the waves are bigger, come faster, and the next one starts while the last two
+	// or three stragglers of this one are still about
+	if (ToSpawn == 0 && (Alive == 0 || (bPremade && Wave > 0 && Alive <= 3)))
 	{
 		WaveTimer -= Dt;
 		if (WaveTimer <= 0)
 		{
-			++Wave; ToSpawn = 2 + Wave; WaveBanner = 2.5f; WaveTimer = 6.f; SpawnTimer = 0;
+			++Wave; ToSpawn = bPremade ? 6 + 3 * Wave : 2 + Wave;
+			UE_LOG(LogKerfline, Display, TEXT("KFWAVE wave %d: %d Hollows"), Wave, ToSpawn); WaveBanner = 2.5f; WaveTimer = bPremade ? 4.f : 6.f; SpawnTimer = 0;
 			// a fresh supply of spare rounds for each wave
 			if (AKfPlayer* P = Cast<AKfPlayer>(UGameplayStatics::GetPlayerPawn(this, 0)))
 			{
@@ -428,13 +464,26 @@ void AKfGameMode::UpdateWaves(float Dt)
 			}
 		}
 	}
-	if (ToSpawn > 0 && Alive < 8)
+	if (ToSpawn > 0 && Alive < (bPremade ? 18 : 8))
 	{
 		SpawnTimer -= Dt;
 		if (SpawnTimer <= 0)
 		{
+			if (bPremade)
+			{
+				// a fresh spot each time: somewhere you can be reached from, out of sight if possible
+				FVector S;
+				SpawnPoints.Reset(); EntryPoints.Reset();
+				if (PickPremadeSpawn(S)) SpawnPoints.Add(S);
+				if (SpawnPoints.Num() && FParse::Param(FCommandLine::Get(), TEXT("KfWaveTest")))
+					if (const APawn* Pl = UGameplayStatics::GetPlayerPawn(this, 0))
+						UE_LOG(LogKerfline, Display, TEXT("KFWAVE spawn at %s, %.0f m from you"), *S.ToCompactString(), FVector::Dist(S, Pl->GetActorLocation()) / 100.0);
+			}
 			if (SpawnHollowAt(FMath::RandRange(0, SpawnPoints.Num() - 1))) --ToSpawn;
-			SpawnTimer = 1.4f;
+			// premade: often a second one out of the same spot, close behind the first
+			if (bPremade && ToSpawn > 0 && SpawnPoints.Num() > 0 && FMath::FRand() < 0.6f
+				&& SpawnHollowAt(SpawnPoints.Num() - 1, FVector(FMath::FRandRange(-140.0, 140.0), FMath::FRandRange(-140.0, 140.0), 0.0))) --ToSpawn;
+			SpawnTimer = bPremade ? 0.7f : 1.4f;
 		}
 	}
 }
@@ -448,14 +497,25 @@ void AKfGameMode::KfSpawnHollow()
 	GetWorld()->SpawnActor<AKfHollow>(AKfHollow::StaticClass(), P->GetActorLocation() + P->GetActorForwardVector() * 600.0, (-P->GetActorForwardVector()).Rotation(), Sp);
 }
 
+void AKfGameMode::KfKillAll()
+{
+	if (bLeaving) { PendingExec = TEXT("KfKillAll"); return; }
+	int32 N = 0;
+	for (TActorIterator<AKfHollow> It(GetWorld()); It; ++It) if (!It->IsDead()) { It->Hurt(10000.f, FVector(0, 0, 100)); ++N; }
+	UE_LOG(LogKerfline, Display, TEXT("KFWAVE KfKillAll: %d Hollows killed, wave %d, %d still to come"), N, Wave, ToSpawn);
+}
+
 void AKfGameMode::KfNextWave() { ToSpawn = 0; WaveTimer = 0; for (TActorIterator<AKfHollow> It(GetWorld()); It; ++It) It->Destroy(); }
 
 // ------------------------------------------------------------------- stress run
 // -ExecCmds="KfStress": 8 enemies chasing an invulnerable player, debris topped up to the cap, then
 // three timed phases (walking, aiming, aiming + firing every 0.35 s). Each phase logs frame, game
 // thread, render thread and GPU times and the game-thread cost of each instrumented section.
+FString AKfGameMode::PendingExec;
+
 void AKfGameMode::KfBloodGallery()
 {
+	if (bLeaving) { PendingExec = TEXT("KfBloodGallery"); return; }
 	ToSpawn = 0; WaveTimer = 1e9f;   // no waves meanwhile
 	// rounds at 6, 9 and 12 s (the first ones may still be compiling shaders), screenshots after each
 	for (int32 Round = 0; Round < 3; ++Round)
@@ -493,6 +553,7 @@ void AKfGameMode::KfBloodGallery()
 
 void AKfGameMode::KfStress()
 {
+	if (bLeaving) { PendingExec = TEXT("KfStress"); return; }
 	StressPhase = 0; StressTimer = 0;
 	UE_LOG(LogKerfline, Display, TEXT("KFSTRESS start"));
 }
@@ -620,6 +681,7 @@ void AKfGameMode::StressTick(float Dt)
 // rigid re-slicing, cutter ray sampling, sword plane) and logs KFSMOKE lines. -KfAutoQuit exits.
 void AKfGameMode::KfSmoke()
 {
+	if (bLeaving) { PendingExec = TEXT("KfSmoke"); return; }
 	SmokeStep = 0; SmokeTimer = 0; SmokeLog.Reset(); SmokeFailures = 0;
 	for (TActorIterator<AKfHollow> It(GetWorld()); It; ++It) It->Destroy();
 	UE_LOG(LogKerfline, Display, TEXT("KFSMOKE start"));
@@ -663,6 +725,17 @@ void AKfGameMode::SmokeTick(float Dt)
 	static FVector SmokeMark = FVector::ZeroVector, SmokePush = FVector::ZeroVector;
 	static double SmokeHeld0 = 0;
 	static TArray<TWeakObjectPtr<AKfHollow>> SmokeExtras;
+	// where the player stood when the test began (open floor: the first Hollow is spawned in front of it).
+	// A later step that needs room and finds walls all round goes back there once and looks again.
+	static FVector SmokeHome = FVector::ZeroVector;
+	auto GoHome = [P]()
+	{
+		if (SmokeHome.IsZero() || FVector::Dist2D(P->GetActorLocation(), SmokeHome) < 100.0) return false;
+		P->SetActorLocation(SmokeHome, false, nullptr, ETeleportType::TeleportPhysics);
+		P->GetCharacterMovement()->StopMovementImmediately();
+		UE_LOG(LogKerfline, Display, TEXT("KFSMOKE note: no room here, back to where the test began"));
+		return true;
+	};
 	static TWeakObjectPtr<AKfDebris> Crate, Aside, Behind;
 	auto SmokeCrate = [this](const FVector& Pos)
 	{
@@ -689,6 +762,7 @@ void AKfGameMode::SmokeTick(float Dt)
 	{
 	case 0:
 		if (SmokeTimer < (FParse::Param(FCommandLine::Get(), TEXT("KfShots")) ? 4.f : 0.5f)) return;
+		SmokeHome = P->GetActorLocation();
 		Shot(TEXT("0_hall"));
 		{
 			FActorSpawnParameters Sp;
@@ -729,8 +803,17 @@ void AKfGameMode::SmokeTick(float Dt)
 			if (bBlood)
 			{
 				Check(KfBlood::IsWarm(), TEXT("the blood's shaders were warmed when the level started"));
+				FString Under;   // for the log: what lies under it (blood only lands on ground flatter than 53 degrees)
+				{
+					FHitResult H;
+					FCollisionQueryParams Q(SCENE_QUERY_STAT(KfSmokeUnder), false, Hollow.Get());
+					const FVector C = Hollow->GetActorLocation();
+					Under = GetWorld()->LineTraceSingleByObjectType(H, C, C - FVector(0, 0, 600), FCollisionObjectQueryParams(ECC_WorldStatic), Q)
+						? FString::Printf(TEXT("%s, normal z %.2f"), H.GetActor() ? *H.GetActor()->GetName() : TEXT("?"), H.ImpactNormal.Z) : TEXT("no floor");
+				}
 				Check(KfBlood::SplatCount() > SmokeBlood0 && Hollow->BleedingStumps() > 0,
-					FString::Printf(TEXT("the cut pools on the floor (%d stains) and the stump keeps dripping"), KfBlood::SplatCount() - SmokeBlood0));
+					FString::Printf(TEXT("the cut pools on the floor (%d stains) and the stump keeps dripping (%d stumps; under it: %s)"),
+						KfBlood::SplatCount() - SmokeBlood0, Hollow->BleedingStumps(), *Under));
 				int32 Flesh = 0;
 				for (TActorIterator<AKfDebris> It(GetWorld()); It; ++It) Flesh += It->ActorHasTag(KfBlood::FleshTag) ? 1 : 0;
 				Check(Flesh >= 1, FString::Printf(TEXT("the severed arm is flesh: shooting or cutting it bleeds (%d pieces)"), Flesh));
@@ -1210,7 +1293,7 @@ void AKfGameMode::SmokeTick(float Dt)
 		if (SmokeTimer < 0.3f) return;
 		{
 			const double Err = KfMonster::RetargetIdleError();
-			Check(Err >= 0 && Err < 2.0, FString::Printf(TEXT("borrowed clips from %s: the idle carries over within %.2f deg"), KfMonster::ActionSource(), Err));
+			Check(Err >= 0 && Err < 2.0, FString::Printf(TEXT("Hollow actions from %s: the idle carries over within %.2f deg"), KfMonster::ActionSource(), Err));
 			Check(KfMonster::NumAttacks() >= 3 && KfMonster::HasReacts() && (KfMonster::NumDeaths() >= 2 || !KfMinion::IsAvailable()),
 				FString::Printf(TEXT("monster actions: %d attacks, flinches %s, %d deaths that end on the floor"), KfMonster::NumAttacks(), KfMonster::HasReacts() ? TEXT("yes") : TEXT("no"), KfMonster::NumDeaths()));
 			if (P->HasRifle() && KfMinion::IsAvailable()) Check(KfWraith::Swings().Num() >= 3, FString::Printf(TEXT("Wraith has %d minion sword strikes"), KfWraith::Swings().Num()));
@@ -1236,7 +1319,7 @@ void AKfGameMode::SmokeTick(float Dt)
 			FPointDamageEvent Ev(4.f, FHitResult(), (Hollow->GetActorLocation() - P->GetActorLocation()).GetSafeNormal2D(), nullptr);
 			const int32 B0 = KfBlood::SplatCount();
 			Hollow->TakeDamage(4.f, Ev, P->GetController(), P);
-			Check(Hollow->IsReacting(), TEXT("a shot Hollow flinches (borrowed hit reaction)"));
+			Check(Hollow->IsReacting(), TEXT("a shot Hollow flinches"));
 			if (bBlood) Check(KfBlood::SplatCount() > B0, FString::Printf(TEXT("a shot Hollow bleeds onto the floor (%d stains)"), KfBlood::SplatCount() - B0));
 		}
 		if (SmokeTimer >= 0.56f && SmokeTimer - Dt < 0.56f)
@@ -1345,6 +1428,14 @@ void AKfGameMode::SmokeTick(float Dt)
 				Shot(TEXT("17_corpse_cut"));
 				Next(3); return;
 			case 3: // look at its chest, then the grab key
+				if (SmokeSubT <= Dt)                         // the first frame of this step
+				{
+					// the leg just cut off can lie between the camera and the chest (a corpse that fell away
+					// from you has its feet towards you), and the grab would take the leg: clear the cut pieces
+					const FVector At = Hollow->Ragdoll->GetBoneLocation(TEXT("pelvis"));
+					for (TActorIterator<AKfDebris> It(GetWorld()); It; ++It)
+						if (!It->IsActorBeingDestroyed() && It->ActorHasTag(KfBlood::FleshTag) && FVector::Dist(It->GetActorLocation(), At) < 400.0) It->Destroy();
+				}
 				if (PC && PC->PlayerCameraManager)
 				{
 					const FVector Cam = PC->PlayerCameraManager->GetCameraLocation();
@@ -1352,7 +1443,21 @@ void AKfGameMode::SmokeTick(float Dt)
 				}
 				if (SmokeSubT < 0.25f) return;
 				P->Weapons->GrabInput(true);
-				Check(P->Grabber->IsHolding() && P->Grabber->GetHeld() == Hollow.Get(), TEXT("hold E on a corpse: grabs it by the limb under the crosshair"));
+				{
+					// what lies on the line from the camera to its chest, for the log if the grab misses
+					FString Seen = TEXT("nothing");
+					if (PC && PC->PlayerCameraManager)
+					{
+						const FVector Cam = PC->PlayerCameraManager->GetCameraLocation(), Chest = Hollow->Ragdoll->GetBoneLocation(TEXT("spine_03"));
+						FHitResult H;
+						FCollisionQueryParams Q(SCENE_QUERY_STAT(KfSmokeGrabLine), true, P);
+						if (GetWorld()->LineTraceSingleByChannel(H, Cam, Chest + (Chest - Cam).GetSafeNormal() * 50.0, ECC_Visibility, Q))
+							Seen = FString::Printf(TEXT("%s %.0f cm along, chest %.0f cm"), H.GetActor() ? *H.GetActor()->GetName() : TEXT("?"), H.Distance, FVector::Dist(Cam, Chest));
+					}
+					const AActor* Held = P->Grabber->IsHolding() ? P->Grabber->GetHeld() : nullptr;
+					Check(Held && Held == Hollow.Get(), FString::Printf(TEXT("hold E on a corpse: grabs it by the limb under the crosshair (holding %s; the line to its chest meets %s)"),
+						Held ? *Held->GetName() : TEXT("nothing"), *Seen));
+				}
 				SmokeHeld0 = FVector::Dist(P->Grabber->GetHeldLocation(), P->GetActorLocation());
 				Next(4); return;
 			case 4:
@@ -1408,17 +1513,20 @@ void AKfGameMode::SmokeTick(float Dt)
 		SmokeO = FVector::ZeroVector;
 		SmokeStep = 28; SmokeTimer = 0; return;
 	}
-	case 28: // Wraith: jump clips, then a flinch
+	case 28: // Wraith: jump clips, then a flinch (another body: just the blow on the health component)
 		KfRestore(P);
-		if (!P->HasRifle()) { SmokeStep = 99; return; }
-		if (P->IsInAirPose() && SmokeO.X == 0) { SmokeO.X = 1; Shot(TEXT("15_jump")); }
-		if (P->IsLanding()) SmokeO.Y = 1;
-		if (SmokeTimer < 1.2f || (SmokeO.Y == 0 && SmokeTimer < 3.f)) return;
-		Check(SmokeO.X == 1, TEXT("a jump plays Wraith's take-off and apex clips"));
-		Check(SmokeO.Y == 1, TEXT("and his landing clip"));
+		if (P->HasRifle())
+		{
+			if (P->IsInAirPose() && SmokeO.X == 0) { SmokeO.X = 1; Shot(TEXT("15_jump")); }
+			if (P->IsLanding()) SmokeO.Y = 1;
+			if (SmokeTimer < 1.2f || (SmokeO.Y == 0 && SmokeTimer < 3.f)) return;
+			Check(SmokeO.X == 1, TEXT("a jump plays Wraith's take-off and apex clips"));
+			Check(SmokeO.Y == 1, TEXT("and his landing clip"));
+		}
+		else if (SmokeTimer < 1.2f) return;   // let the jump land
 		SmokeBlood0 = KfBlood::SplatCount();
 		P->TakeHit(1.f, P->GetActorLocation() + P->GetActorForwardVector() * 200.0);
-		Check(P->IsFlinching(), TEXT("a blow makes Wraith flinch"));
+		if (P->HasRifle()) Check(P->IsFlinching(), TEXT("a blow makes Wraith flinch"));
 		if (bBlood) Check(KfBlood::SplatCount() > SmokeBlood0, TEXT("and draws blood"));
 		Check(FMath::IsNearlyEqual(P->GetHealth(), 99.f), FString::Printf(TEXT("the blow comes off his health component (%.0f)"), P->GetHealth()));
 		P->Life->Regenerate(5.f);   // as if 5 s went by without a hit
@@ -1515,7 +1623,7 @@ void AKfGameMode::SmokeTick(float Dt)
 		KfRestore(P);
 		if (SmokeSub == 0)
 		{
-			if (!KfMonster::PhysicsAsset() || FParse::Param(FCommandLine::Get(), TEXT("KfNoRagdoll"))) { SmokeStep = 99; return; }
+			if (!KfMonster::PhysicsAsset() || FParse::Param(FCommandLine::Get(), TEXT("KfNoRagdoll"))) { SmokeStep = 41; SmokeSub = 0; SmokeTimer = 0; return; }
 			const FVector From = P->GetActorLocation();
 			FCollisionQueryParams Q(SCENE_QUERY_STAT(KfSmokeShove), false, P);
 			ShoveDir = FVector::ZeroVector;
@@ -1601,7 +1709,7 @@ void AKfGameMode::SmokeTick(float Dt)
 		};
 		if (SmokeSub == 0)
 		{
-			if (!KfMonster::PhysicsAsset() || FParse::Param(FCommandLine::Get(), TEXT("KfNoRagdoll"))) { SmokeStep = 99; return; }
+			if (!KfMonster::PhysicsAsset() || FParse::Param(FCommandLine::Get(), TEXT("KfNoRagdoll"))) { SmokeStep = 42; SmokeSub = 0; return; }
 			// a wall 5 to 14 m away, square on
 			const FVector From = P->GetActorLocation() + FVector(0, 0, 40);
 			FCollisionQueryParams Q(SCENE_QUERY_STAT(KfSmokePin), false, P);
@@ -1613,7 +1721,7 @@ void AKfGameMode::SmokeTick(float Dt)
 				if (GetWorld()->LineTraceSingleByObjectType(H, From, From + D * 1400.0, FCollisionObjectQueryParams(ECC_WorldStatic), Q)
 					&& H.Distance > 500.0 && FMath::Abs(H.ImpactNormal.Z) < 0.3 && FVector::DotProduct(FVector(H.ImpactNormal), -D) > 0.7) { Dir = D; WallPoint = H.ImpactPoint; }
 			}
-			if (Dir.IsZero()) { Check(false, TEXT("found a wall to pin a body to")); SmokeStep = 99; return; }
+			if (Dir.IsZero()) { Check(false, TEXT("found a wall to pin a body to")); SmokeStep = 42; SmokeSub = 0; return; }
 			for (TActorIterator<AKfHollow> It(GetWorld()); It; ++It) if (FVector::Dist(It->GetActorLocation(), From) < 1500.0) It->Destroy();
 			for (TActorIterator<AKfDebris> It(GetWorld()); It; ++It) if (FMath::PointDistToSegment(It->GetActorLocation(), From, WallPoint) < 250.0) It->Destroy();
 			FActorSpawnParameters Sp;
@@ -1623,7 +1731,7 @@ void AKfGameMode::SmokeTick(float Dt)
 			SmokeSub = 1; SmokeTimer = 0;
 			return;
 		}
-		if (!Body.IsValid()) { Check(false, TEXT("the pin test body vanished")); SmokeStep = 99; return; }
+		if (!Body.IsValid()) { Check(false, TEXT("the pin test body vanished")); SmokeStep = 42; SmokeSub = 0; return; }
 		switch (SmokeSub)
 		{
 		case 1:
@@ -1649,7 +1757,7 @@ void AKfGameMode::SmokeTick(float Dt)
 			if (Pin.IsValid() && !Pin->IsPinned() && SmokeTimer < 2.5f) return;
 			Check(Pin.IsValid() && Pin->IsPinned() && Pin->GetSurface() == EKfPinSurface::Wall,
 				FString::Printf(TEXT("it strikes the wall, detected as a wall, and is pinned there (%s)"), Pin.IsValid() ? AKfPin::SurfaceName(Pin->GetSurface()) : TEXT("no pin")));
-			if (!Pin.IsValid() || !Pin->IsPinned()) { SmokeStep = 99; return; }
+			if (!Pin.IsValid() || !Pin->IsPinned()) { SmokeStep = 42; SmokeSub = 0; return; }
 			Held0 = Body->PelvisWorld();
 			bGlowSeen = false;
 			SmokeSub = 5; SmokeTimer = 0;
@@ -1688,7 +1796,8 @@ void AKfGameMode::SmokeTick(float Dt)
 					const FVector Spot = From + D * 350.0;
 					if (GetWorld()->LineTraceSingleByObjectType(H, Spot, Spot - FVector(0, 0, 400), FCollisionObjectQueryParams(ECC_WorldStatic), Q) && H.ImpactNormal.Z > 0.9) FloorPoint = H.ImpactPoint;
 				}
-				if (FloorPoint.IsZero()) { Check(false, TEXT("found open floor to pin a body to")); SmokeStep = 99; return; }
+				if (FloorPoint.IsZero() && GoHome()) { SmokeTimer = 0; return; }   // look again from there
+				if (FloorPoint.IsZero()) { Check(false, TEXT("found open floor to pin a body to")); SmokeStep = 42; SmokeSub = 0; return; }
 			}
 			AimAt(FloorPoint);
 			Check(P->Grabber->GrabActor(Body.Get(), Body->PelvisWorld()), TEXT("picked up again"));
@@ -1711,8 +1820,207 @@ void AKfGameMode::SmokeTick(float Dt)
 			Shot(TEXT("25_pinned_ground"));
 			if (Pin.IsValid()) Pin->Destroy();
 			Body->Destroy();
-			SmokeStep = 99; SmokeTimer = 0;
+			SmokeStep = 42; SmokeSub = 0; SmokeTimer = 0;
 			return;
+		}
+		return;
+	}
+	case 42: // the rewind: a crate cut twice flies back together, whole, where it stood; a Hollow gets its arm back
+	{
+		static TWeakObjectPtr<AKfHollow> RwHollow;
+		static FVector RwAt = FVector::ZeroVector, RwDir = FVector::ZeroVector, RwHollowAt = FVector::ZeroVector;
+		static double RwVolume = 0;
+		static float RwTook = 0;
+		UKfSliceSubsystem* Sub = Slicer();
+		auto PiecesNear = [this](const FVector& At, double R)
+		{
+			TArray<AKfDebris*> Out;
+			for (TActorIterator<AKfDebris> It(GetWorld()); It; ++It) if (!It->IsActorBeingDestroyed() && FVector::Dist(It->GetActorLocation(), At) < R) Out.Add(*It);
+			return Out;
+		};
+		switch (SmokeSub)
+		{
+		case 0:
+		{
+			if (!Sub) { Check(false, TEXT("the slice subsystem is there for the rewind")); SmokeStep = 43; SmokeSub = 0; SmokeTimer = 0; return; }
+			const FVector From = P->GetActorLocation();
+			FCollisionQueryParams Q(SCENE_QUERY_STAT(KfSmokeRewind), false, P);
+			FVector Dir = FVector::ZeroVector;
+			for (int32 k = 0; k < 8 && Dir.IsZero(); ++k)
+			{
+				const FVector D = P->GetActorForwardVector().GetSafeNormal2D().RotateAngleAxis(45.0 * k, FVector::UpVector);
+				if (!GetWorld()->SweepTestByObjectType(From, From + D * 600.0, FQuat::Identity, FCollisionObjectQueryParams(ECC_WorldStatic), FCollisionShape::MakeSphere(70.f), Q)) Dir = D;
+			}
+			if (Dir.IsZero() && GoHome()) return;                             // look again from there next frame
+			if (Dir.IsZero()) { Check(false, TEXT("found a clear stretch of floor for the rewind test")); SmokeStep = 43; SmokeSub = 0; SmokeTimer = 0; return; }
+			for (TActorIterator<AKfHollow> It(GetWorld()); It; ++It) if (FVector::Dist(It->GetActorLocation(), From) < 1000.0) It->Destroy();
+			for (TActorIterator<AKfDebris> It(GetWorld()); It; ++It)
+				if (FMath::PointDistToSegment(It->GetActorLocation(), From, From + Dir * 700.0) < 320.0) It->Destroy();
+			FHitResult H;
+			const FVector Spot = From + Dir * 300.0;
+			const double FloorZ = GetWorld()->LineTraceSingleByChannel(H, Spot + FVector(0, 0, 100), Spot - FVector(0, 0, 400), ECC_WorldStatic, Q) ? H.ImpactPoint.Z : From.Z - P->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+			RwAt = FVector(Spot.X, Spot.Y, FloorZ + 62.0);
+			RwDir = Dir;
+			P->SetActorRotation(Dir.Rotation());
+			AKfDebris* D = SpawnPiece(MakeRigidFragment(KfMesh::MakeCrate(120)), FTransform(Dir.Rotation(), RwAt), FVector::ZeroVector, FVector::ZeroVector, false);
+			if (D) { D->Mesh->SetSimulatePhysics(false); RwVolume = D->GetVolume(); }
+			const FVector N = FVector(0.35, -0.2, 1.0).GetSafeNormal();
+			Check(D && RequestSlice(D, N, FVector::DotProduct(N, RwAt)), TEXT("queue the first cut of the rewind crate"));
+			SmokeSub = 1; SmokeTimer = 0;
+			return;
+		}
+		case 1:   // the bigger half, cut again
+			if (!bIdle && SmokeTimer < 5.f) return;
+			{
+				AKfDebris* Big = nullptr;
+				for (AKfDebris* D : PiecesNear(RwAt, 250.0)) if (!Big || D->GetVolume() > Big->GetVolume()) Big = D;
+				Check(Big && Sub->RewindFamilyOf(Big).IsSet(), TEXT("a cut piece remembers what it was cut from"));
+				const FVector N = FVector(1.0, 0.3, 0.1).GetSafeNormal();
+				if (!Big || !RequestSlice(Big, N, FVector::DotProduct(N, Big->GetActorLocation()))) { Check(false, TEXT("queue the second cut of the rewind crate")); SmokeStep = 43; SmokeSub = 0; SmokeTimer = 0; return; }
+			}
+			SmokeSub = 2; SmokeTimer = 0;
+			return;
+		case 2:   // let the pieces fall, then hold G with the crosshair on them
+			if ((!bIdle && SmokeTimer < 5.f) || SmokeTimer < 1.f) return;
+			{
+				const TArray<AKfDebris*> Near = PiecesNear(RwAt, 300.0);
+				const FKfRewindFamily F = Near.Num() > 0 ? Sub->RewindFamilyOf(Near[0]) : FKfRewindFamily();
+				Check(Near.Num() == 3 && F.IsSet() && Sub->RewindCutsLeft(F) == 2, FString::Printf(TEXT("three pieces, two cuts to undo (%d pieces, %d cuts)"), Near.Num(), Sub->RewindCutsLeft(F)));
+				if (APlayerController* PC = Cast<APlayerController>(P->GetController()))
+				{
+					const KfView::FView V = KfView::Get(P);
+					PC->SetControlRotation((RwAt - FVector(0, 0, 30) - V.Location).Rotation());
+				}
+				KfSmokeKey(P, EKeys::G, IE_Pressed);
+			}
+			SmokeSub = 3; SmokeTimer = 0;
+			return;
+		case 3:
+			if (SmokeTimer > 0.1f && SmokeTimer - Dt <= 0.1f)
+				Check(Sub->IsRewinding() && P->Rewind->GetState() == EKfRewindState::Rewinding, TEXT("holding G sends the pieces flying back"));
+			if (SmokeTimer > 0.3f && SmokeTimer - Dt <= 0.3f) Shot(TEXT("26_rewind"));
+			if (P->Rewind->GetState() != EKfRewindState::Done && SmokeTimer < 5.f) return;
+			RwTook = SmokeTimer;
+			Check(P->Rewind->GetState() == EKfRewindState::Done, FString::Printf(TEXT("the rewind finished: whole again (%.1f s)"), RwTook));
+			KfSmokeKey(P, EKeys::G, IE_Released);
+			{
+				const TArray<AKfDebris*> Near = PiecesNear(RwAt, 300.0);
+				AKfDebris* Whole = Near.Num() == 1 ? Near[0] : nullptr;
+				Check(Whole && FVector::Dist(Whole->GetActorLocation(), RwAt) < 2.0 && FMath::Abs(Whole->GetVolume() - RwVolume) < RwVolume * 0.001,
+					FString::Printf(TEXT("the crate stands whole where it was cut (%d pieces there, %.1f cm off, %.0f of %.0f cm3)"), Near.Num(),
+						Whole ? FVector::Dist(Whole->GetActorLocation(), RwAt) : -1.0, Whole ? Whole->GetVolume() : 0.0, RwVolume));
+				Check(Whole && !Whole->Mesh->IsSimulatingPhysics() && !Sub->RewindFamilyOf(Whole).IsSet(), TEXT("it is as it was before the first cut: standing still, nothing left to undo"));
+				const FVector N = FVector(0, 1, 0.2).GetSafeNormal();
+				CutsBefore = Stats().Cuts;
+				Check(Whole && RequestSlice(Whole, N, FVector::DotProduct(N, RwAt)), TEXT("queue a cut of the rewound crate"));
+			}
+			SmokeSub = 4; SmokeTimer = 0;
+			return;
+		case 4:
+			// the cut to finish, and a few frames for the component to see that G is up
+			if ((!bIdle || SmokeTimer < 0.15f) && SmokeTimer < 5.f) return;
+			Check(Stats().Cuts == CutsBefore + 1 && Stats().LastFragments == 2, TEXT("the rewound crate cuts like new"));
+			Check(P->Rewind->GetState() == EKfRewindState::Idle && !P->Rewind->IsHeld(), TEXT("the rewind stops when G is let go"));
+			if (!KfMonster::Get().bValid) { UE_LOG(LogKerfline, Display, TEXT("KFSMOKE skip: Hollow rewind (no Hollow body in this project)")); SmokeStep = 43; SmokeSub = 0; SmokeTimer = 0; return; }
+			{
+				for (AKfDebris* D : PiecesNear(RwAt, 300.0)) D->Destroy();
+				// a clean slate where it stands: any severed piece found there afterwards is from its own cut
+				const FVector At = P->GetActorLocation() + RwDir * 400.0;
+				for (AKfDebris* D : PiecesNear(At, 600.0)) if (D->ActorHasTag(KfBlood::FleshTag)) D->Destroy();
+				FActorSpawnParameters Sp;
+				Sp.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AdjustIfPossibleButAlwaysSpawn;
+				RwHollow = GetWorld()->SpawnActor<AKfHollow>(AKfHollow::StaticClass(), At, (-RwDir).Rotation(), Sp);
+				Check(RwHollow.IsValid(), TEXT("spawn a Hollow for the rewind"));
+				if (RwHollow.IsValid()) { RwHollow->bFrozen = true; RwHollow->bArmOutTest = true; }
+			}
+			SmokeSub = 5; SmokeTimer = 0;
+			return;
+		case 5:   // its right arm off
+			if (SmokeTimer < 0.6f) return;
+			if (!RwHollow.IsValid()) { Check(false, TEXT("the rewind Hollow vanished")); SmokeStep = 43; SmokeSub = 0; SmokeTimer = 0; return; }
+			{
+				const FTransform Xf = RwHollow->BodyTransform();
+				const FVector ShR = Xf.TransformPosition(RwHollow->Rig.BonePos(RwHollow->Rig.Bone(TEXT("upperarm_r"))));
+				const FVector ShL = Xf.TransformPosition(RwHollow->Rig.BonePos(RwHollow->Rig.Bone(TEXT("upperarm_l"))));
+				const FVector N = (ShR - ShL).GetSafeNormal2D();
+				Check(!N.IsNearlyZero() && RequestSlice(RwHollow.Get(), N, FVector::DotProduct(N, ShR + N * 14.0)), TEXT("queue the rewind Hollow's arm cut"));
+			}
+			SmokeSub = 6; SmokeTimer = 0;
+			return;
+		case 6:
+			if ((!bIdle && SmokeTimer < 5.f) || SmokeTimer < 0.8f) return;   // the arm drops
+			{
+				const FKfRewindFamily F = RwHollow.IsValid() ? Sub->RewindFamilyOf(RwHollow.Get()) : FKfRewindFamily();
+				Check(RwHollow.IsValid() && !RwHollow->IsIntact() && RwHollow->GetHealth() < AKfHollow::MaxHealth, TEXT("the rewind Hollow lost its arm (and some health)"));
+				Check(F.IsSet() && Sub->RewindCutsLeft(F) == 1, TEXT("it remembers what it lost"));
+				RwHollowAt = RwHollow.IsValid() ? RwHollow->GetActorLocation() : FVector::ZeroVector;
+				Check(F.IsSet() && Sub->RewindStep(F), TEXT("start the Hollow's rewind"));
+			}
+			SmokeSub = 7; SmokeTimer = 0;
+			return;
+		case 7:
+			if (SmokeTimer > 0.25f && SmokeTimer - Dt <= 0.25f) Shot(TEXT("27_rewind_hollow"));
+			if (Sub->IsRewinding() && SmokeTimer < 3.f) return;
+			{
+				AKfHollow* NewH = nullptr;
+				for (TActorIterator<AKfHollow> It(GetWorld()); It; ++It)
+					if (!It->IsActorBeingDestroyed() && FVector::Dist2D(It->GetActorLocation(), RwHollowAt) < 300.0) NewH = *It;
+				int32 Flesh = 0;
+				FString Ages;
+				for (AKfDebris* D : PiecesNear(RwHollowAt, 400.0))
+					if (D->ActorHasTag(KfBlood::FleshTag)) { ++Flesh; Ages += FString::Printf(TEXT(" %.1fs old"), D->GetGameTimeSinceCreation()); }
+				Check(!RwHollow.IsValid() && NewH && NewH->IsIntact() && !NewH->IsDead() && NewH->GetHealth() >= AKfHollow::MaxHealth,
+					TEXT("a whole Hollow stands where the cut one was, at full health"));
+				Check(Flesh == 0, FString::Printf(TEXT("its arm flew back: no severed piece is left (%d%s)"), Flesh, *Ages));
+				if (NewH) NewH->Destroy();
+			}
+			SmokeStep = 43; SmokeSub = 0; SmokeTimer = 0;
+			return;
+		}
+		return;
+	}
+	case 43: // the comic look (Kerf Comic): on from the start, F2 turns it off and on again
+	{
+		const bool bWantComic = !FParse::Param(FCommandLine::Get(), TEXT("KfNoComic"));
+		if (SmokeSub == 0)
+		{
+			Check(UKfComicLibrary::IsComicEnabled() == bWantComic, bWantComic ? TEXT("the comic look is on from the start") : TEXT("-KfNoComic starts without the comic look"));
+			KfSmokeKey(P, EKeys::F2, IE_Pressed);
+			SmokeSub = 1; SmokeTimer = 0;
+		}
+		else if (SmokeSub == 1 && SmokeTimer > 0.15f) { KfSmokeKey(P, EKeys::F2, IE_Released); SmokeSub = 2; SmokeTimer = 0; }
+		else if (SmokeSub == 2 && SmokeTimer > 0.15f)
+		{
+			Check(UKfComicLibrary::IsComicEnabled() != bWantComic, TEXT("F2 flips the comic look"));
+			KfSmokeKey(P, EKeys::F2, IE_Pressed);
+			SmokeSub = 3; SmokeTimer = 0;
+		}
+		else if (SmokeSub == 3 && SmokeTimer > 0.15f) { KfSmokeKey(P, EKeys::F2, IE_Released); SmokeSub = 4; SmokeTimer = 0; }
+		else if (SmokeSub == 4 && SmokeTimer > 0.15f)
+		{
+			Check(UKfComicLibrary::IsComicEnabled() == bWantComic, TEXT("F2 again brings it back"));
+			IConsoleVariable* Bands = IConsoleManager::Get().FindConsoleVariable(TEXT("r.KerfComic.Bands"));
+			IConsoleVariable* Outline = IConsoleManager::Get().FindConsoleVariable(TEXT("r.KerfComic.Outline"));
+			Check(Bands && Outline && Bands->GetInt() > 0 && Outline->GetFloat() > 0.f, TEXT("the comic settings are there: ink lines and cel bands"));
+			// the open character ships with the repository: it must load and stand like a person
+			const KfOpenMan::FData& O = KfOpenMan::Get();
+			Check(KfOpenMan::IsAvailable() && O.bValid, FString::Printf(TEXT("the open character loads (%s)"), O.bValid ? TEXT("ok") : *O.Error));
+			if (O.bValid)
+			{
+				Check(O.Height > 150.0 && O.Height < 200.0 && O.Skel.Num() >= 24, FString::Printf(TEXT("it stands %.0f cm tall on %d bones"), O.Height, O.Skel.Num()));
+				Check(O.GroundSpeed[KfOpenMan::Run] > 200.f && O.GroundSpeed[KfOpenMan::Walk] > 60.f,
+					FString::Printf(TEXT("its feet move at a walk (%.0f cm/s) and a run (%.0f cm/s)"), O.GroundSpeed[KfOpenMan::Walk], O.GroundSpeed[KfOpenMan::Run]));
+				bool bClips = true;
+				for (int32 c = 0; c < KfOpenMan::ClipCount; ++c) bClips &= O.Clips.IsValidIndex(c) && O.Clips[c] != nullptr;
+				Check(bClips, TEXT("all its clips are there"));
+			}
+			if (KfOpenMan::IsForced())
+			{
+				Check(KfMonster::IsOpenMan(), TEXT("-KfOpenBody: the Hollows wear the open character"));
+				const UPhysicsAsset* PA = KfMonster::PhysicsAsset();
+				Check(PA && PA->SkeletalBodySetups.Num() >= 10, FString::Printf(TEXT("its ragdoll has %d bodies"), PA ? PA->SkeletalBodySetups.Num() : 0));
+			}
+			SmokeStep = 99; SmokeTimer = 0;
 		}
 		return;
 	}

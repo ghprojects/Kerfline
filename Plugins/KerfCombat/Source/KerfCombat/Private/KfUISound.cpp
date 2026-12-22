@@ -67,6 +67,31 @@ TArray<int16> KfUISound::Render(EKfUISound Sound, int32 Variant)
 		AddTone(Buf, 0.055f, 0.2f, 1980.f * Shift, 2000.f * Shift, 0.08f, 0.002f, 0.03f);       // a little shimmer
 		break;
 	}
+	case EKfUISound::Rewind:
+	{
+		// a tone sweeping up an octave and a half while it swells (a sound played backwards grows, not fades)
+		const float Len = 0.5f;
+		Buf.SetNumZeroed(FMath::RoundToInt(SampleRate * Len));
+		double Ph1 = 0.0, Ph2 = 0.0;
+		for (int32 i = 0; i < Buf.Num(); ++i)
+		{
+			const float T = float(i) / SampleRate, U = T / Len;
+			const float F = 220.f * Shift * FMath::Pow(2.f, 1.5f * U * U);
+			Ph1 += 2.0 * PI * F / SampleRate;
+			Ph2 += 2.0 * PI * F * 1.503 / SampleRate;   // a slightly sour fifth: shimmer
+			const float Env = FMath::Pow(U, 1.6f) * FMath::Min(1.f, (1.f - U) * 25.f);
+			Buf[i] = (0.42f * FMath::Sin(Ph1) + 0.18f * FMath::Sin(Ph2) + 0.08f * FMath::Sin(3.0 * Ph1) + Rng.FRandRange(-0.05f, 0.05f) * U) * Env;
+		}
+		break;
+	}
+	case EKfUISound::Fuse:
+	{
+		Buf.SetNumZeroed(SampleRate * 220 / 1000);
+		AddTone(Buf, 0.f, 0.22f, 150.f * Shift, 70.f * Shift, 0.5f, 0.001f, 0.05f);             // the knock
+		AddTone(Buf, 0.f, 0.12f, 1320.f * Shift, 1340.f * Shift, 0.16f, 0.001f, 0.025f, 0.2f);  // its bright edge
+		for (int32 i = 0; i < SampleRate / 400 && i < Buf.Num(); ++i) Buf[i] += Rng.FRandRange(-0.3f, 0.3f) * (1.f - i / float(SampleRate / 400));
+		break;
+	}
 	}
 	return ToPcm(Buf);
 }
@@ -111,4 +136,6 @@ static FAutoConsoleCommand GKfSaveUISounds(TEXT("Kerf.SaveUISounds"), TEXT("Save
 		Save(TEXT("WheelTick.wav"), KfUISound::Render(EKfUISound::Tick, 0));
 		Save(TEXT("WheelTick_Higher.wav"), KfUISound::Render(EKfUISound::Tick, 4));
 		Save(TEXT("WheelPick.wav"), KfUISound::Render(EKfUISound::Pick, 0));
+		Save(TEXT("Rewind.wav"), KfUISound::Render(EKfUISound::Rewind, 0));
+		Save(TEXT("Fuse.wav"), KfUISound::Render(EKfUISound::Fuse, 0));
 	}));

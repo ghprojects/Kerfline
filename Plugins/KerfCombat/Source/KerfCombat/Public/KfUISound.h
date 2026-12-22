@@ -10,6 +10,8 @@ enum class EKfUISound : uint8
 {
 	Tick,     // a short bright click: the pointer moves onto another slice
 	Pick,     // a quick rising two-note chime: a weapon is taken
+	Rewind,   // a swelling, rising sweep: something is being pulled back in time
+	Fuse,     // a soft low knock with a bright edge: pieces snap back together
 };
 
 namespace KfUISound

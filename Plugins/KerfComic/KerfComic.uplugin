@@ -1,0 +1,24 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Kerf Comic",
+	"Description": "A comic-book look for any game, as a post-process written in code (no material assets): black ink outlines on silhouettes and creases, found from the depth buffer, and cel shading that flattens light into a few hard bands. Toggle it with one console variable or Blueprint call.",
+	"Category": "Rendering",
+	"CreatedBy": "Kerfline contributors",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EngineVersion": "5.8.0",
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "KerfComic",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit"
+		}
+	]
+}

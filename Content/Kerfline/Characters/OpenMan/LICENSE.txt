@@ -1,0 +1,28 @@
+The open character (everything in this folder)
+==============================================
+
+Source:   "Man Base Mesh" (rigged), by Grab3D
+          https://grab3d.com/models/characters/man-base-character/  (man-base-character-rigged.fbx)
+License:  CC0 1.0 Universal (public domain dedication)
+          https://creativecommons.org/publicdomain/zero/1.0/legalcode
+
+Grab3D's statement, as shipped with the model:
+
+  To the extent possible under law, Grab3D has waived all copyright and related or neighboring rights to the
+  3D models, textures and images in this package. This work is published from: Germany.
+
+  Origin / AI disclosure
+  Method: AI-assisted (contains AI-generated content)
+  Base mesh and textures generated with an AI image-to-3D tool (Meshy), then cleaned up, scaled, textured and
+  checked in Blender.
+  If your platform requires disclosure of AI-generated content (for example Steam), this asset counts as
+  AI-assisted.
+
+Changes made by the Kerfline project (also released under CC0 1.0):
+  * bones renamed to the Unreal mannequin's names; mesh decimated from 262,348 to 24,000 triangles;
+    converted to centimetres;
+  * a PBR material (M_OpenMan) and a grey-green copy of the colour texture for the Hollows (MI_OpenHollow);
+  * every clip except the model's own walk and run authored for this project: idle, three strikes, four
+    flinches, sidesteps, a run backwards and gun-holding versions.
+
+How it was built: Tools/OpenMan/build_openman.py (Blender) and Tools/OpenMan/import_openman_ue.py (Unreal).

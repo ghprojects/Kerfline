@@ -16,6 +16,43 @@ DEFINE_LOG_CATEGORY_STATIC(LogKfManny, Log, All);
 
 using namespace Kf;
 
+// =================================================================== the open character
+namespace KfOpenMan
+{
+	static KfAnim::FData GData;
+	static bool GLoaded = false;
+	static const TCHAR* GMesh = TEXT("/Game/Kerfline/Characters/OpenMan/SK_OpenMan");
+
+	bool IsAvailable() { return FPackageName::DoesPackageExist(GMesh); }
+	bool IsForced() { return FParse::Param(FCommandLine::Get(), TEXT("KfOpenBody")); }
+
+	const FData& Get()
+	{
+		check(IsInGameThread());
+		if (!GLoaded)
+		{
+			GLoaded = true;
+			if (!IsAvailable()) { GData.Error = TEXT("not in the project"); return GData; }
+			KfAnim::FDef Def;
+			Def.Name = TEXT("Open character");
+			Def.Mesh = TEXT("/Game/Kerfline/Characters/OpenMan/SK_OpenMan.SK_OpenMan");
+			Def.SliceLOD = 0;                     // its only LOD
+			static TArray<FString> Paths;
+			Paths.Reset();
+			for (const TCHAR* N : { TEXT("Idle"), TEXT("Walk"), TEXT("Run"), TEXT("RunBack"), TEXT("StrafeL"), TEXT("StrafeR"),
+				TEXT("GunIdle"), TEXT("GunRun"), TEXT("GunRunBack"), TEXT("GunStrafeL"), TEXT("GunStrafeR"),
+				TEXT("Attack"), TEXT("Attack2"), TEXT("Attack3"), TEXT("ReactFront"), TEXT("ReactBack"), TEXT("ReactLeft"), TEXT("ReactRight") })
+				Paths.Add(FString::Printf(TEXT("/Game/Kerfline/Characters/OpenMan/A_OpenMan_%s.A_OpenMan_%s"), N, N));
+			for (const FString& P : Paths) Def.Clips.Add(*P);
+			check(Def.Clips.Num() == ClipCount);
+			Def.Locomotion = { Walk, Run, RunBack, StrafeL, StrafeR, GunRun, GunRunBack, GunStrafeL, GunStrafeR };
+			KfAnim::Load(Def, GData);
+			if (!GData.bValid) UE_LOG(LogKfManny, Error, TEXT("Open character unavailable: %s"), *GData.Error);
+		}
+		return GData;
+	}
+}
+
 // =================================================================== Manny (the Hollows)
 namespace KfManny
 {
@@ -141,7 +178,7 @@ namespace KfMinion
 namespace KfMonster
 {
 	static KfAnim::FData GReptile;
-	static bool GLoaded = false, GIsReptile = false;
+	static bool GLoaded = false, GIsReptile = false, GIsOpen = false;
 	static TArray<int32> GAttackMap;                  // reptile bone -> Manny bone, for the borrowed punch
 	static TArray<uint16> GSlots;
 
@@ -151,7 +188,8 @@ namespace KfMonster
 		if (GLoaded) return;
 		GLoaded = true;
 		const TCHAR* Pkg = TEXT("/Game/Reptilian_monster/Base_mesh/SK_Reptilian_monster");
-		if (!FParse::Param(FCommandLine::Get(), TEXT("KfManny")) && FPackageName::DoesPackageExist(Pkg))
+		const bool bManny = FParse::Param(FCommandLine::Get(), TEXT("KfManny"));
+		if (!bManny && !KfOpenMan::IsForced() && FPackageName::DoesPackageExist(Pkg))
 		{
 			KfAnim::FDef Def;
 			Def.Name = TEXT("Reptilian monster");
@@ -179,12 +217,28 @@ namespace KfMonster
 			}
 			else UE_LOG(LogKfManny, Error, TEXT("Reptilian monster unavailable (%s): the Hollows use Manny"), *GReptile.Error);
 		}
-		if (!GIsReptile) GSlots = { (uint16)KfMat::HollowA, (uint16)KfMat::HollowB };
-		UE_LOG(LogKfManny, Display, TEXT("Hollows: %s"), GIsReptile ? TEXT("Reptilian monster") : TEXT("Manny"));
+		// the open character (always in the repository) before Manny (an engine template, not shipped)
+		if (!GIsReptile && !bManny && KfOpenMan::IsAvailable() && KfOpenMan::Get().bValid) GIsOpen = true;
+		if (GIsOpen) GSlots = { (uint16)KfMat::OpenHollow };
+		else if (!GIsReptile) GSlots = { (uint16)KfMat::HollowA, (uint16)KfMat::HollowB };
+		UE_LOG(LogKfManny, Display, TEXT("Hollows: %s"), BodyName());
 	}
 
-	const FData& Get() { Load(); return GIsReptile ? GReptile : KfManny::Get(); }
+	const FData& Get() { Load(); return GIsReptile ? GReptile : GIsOpen ? KfOpenMan::Get() : KfManny::Get(); }
 	bool IsReptile() { Load(); return GIsReptile; }
+	bool IsOpenMan() { Load(); return GIsOpen; }
+	const TCHAR* BodyName() { return GIsReptile ? TEXT("Reptilian monster") : GIsOpen ? TEXT("open character") : TEXT("Manny"); }
+
+	static int32 OpenClip(int32 Clip)
+	{
+		switch (Clip)
+		{
+		case Walk: return KfOpenMan::Walk;
+		case Run: return KfOpenMan::Run;
+		case Attack: return KfOpenMan::Attack;
+		default: return KfOpenMan::Idle;
+		}
+	}
 
 	static int32 MannyClip(int32 Clip)
 	{
@@ -200,6 +254,7 @@ namespace KfMonster
 	float Length(int32 Clip)
 	{
 		Load();
+		if (GIsOpen) { const KfAnim::FData& O = KfOpenMan::Get(); const int32 C = OpenClip(Clip); return O.Length.IsValidIndex(C) ? O.Length[C] : 1.f; }
 		if (GIsReptile && Clip != Attack) return GReptile.Length.IsValidIndex(Clip) ? GReptile.Length[Clip] : 1.f;
 		const KfAnim::FData& M = KfManny::Get();
 		const int32 C = MannyClip(Clip);
@@ -209,14 +264,15 @@ namespace KfMonster
 	float GroundSpeed(int32 Clip)
 	{
 		Load();
-		const KfAnim::FData& D = GIsReptile ? GReptile : KfManny::Get();
-		const int32 C = GIsReptile ? Clip : MannyClip(Clip);
+		const KfAnim::FData& D = GIsReptile ? GReptile : GIsOpen ? KfOpenMan::Get() : KfManny::Get();
+		const int32 C = GIsReptile ? Clip : GIsOpen ? OpenClip(Clip) : MannyClip(Clip);
 		return D.GroundSpeed.IsValidIndex(C) ? D.GroundSpeed[C] : 0.f;
 	}
 
 	void Sample(int32 Clip, double Time, TArray<FTransform>& Out)
 	{
 		Load();
+		if (GIsOpen) { KfAnim::Sample(KfOpenMan::Get(), OpenClip(Clip), Time, Out); return; }
 		if (!GIsReptile) { KfManny::Sample(MannyClip(Clip), Time, Out); return; }
 		if (Clip != Attack) { KfAnim::Sample(GReptile, Clip, Time, Out); return; }
 		// Manny's punch on the reptile: his local bone rotations, the reptile's own bone lengths
@@ -273,6 +329,17 @@ namespace KfMonster
 			for (int32 i = 0; i < KfMinion::NumAttacks; ++i) GAct.Attacks.Add(KfMinion::FirstAttack + i);
 			for (int32 i = 0; i < 4; ++i) GAct.React[i] = KfMinion::FirstReact + i;
 			for (int32 i = 0; i < KfMinion::NumDeaths; ++i) GAct.Deaths.Add(KfMinion::FirstDeath + i);
+		}
+		else if (GIsOpen)
+		{
+			// the open character brings its own: the same skeleton, so the transfer below is exact
+			GAct.Src = &KfOpenMan::Get();
+			GAct.Name = TEXT("the open character itself");
+			SrcIdle = KfOpenMan::Idle;
+			GAct.Attacks = { KfOpenMan::Attack, KfOpenMan::Attack2, KfOpenMan::Attack3 };
+			GAct.React[ReactFront] = KfOpenMan::ReactFront; GAct.React[ReactBack] = KfOpenMan::ReactBack;
+			GAct.React[ReactLeft] = KfOpenMan::ReactLeft; GAct.React[ReactRight] = KfOpenMan::ReactRight;
+			// no death falls: its ragdoll takes over the moment it dies
 		}
 		else
 		{
